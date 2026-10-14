@@ -453,6 +453,9 @@ def create_ubcc_system(options, full_system, system, dma_ports, bootmem,
         # epRnfMachineID in initializeTBE for dir_sharers tracking.
         for hnf_cntrl in nd['hnf_cntrls']:
             hnf_cntrl.epRnfMachineVersion = nd['ep_rnf_cntrl'].version
+            hnf_cntrl.ubcc_ru_combine = (
+                _ha_profile != 'ha-vi' and
+                os.environ.get('UBCC_RU_COMBINE', '') == '1')
         for sid, hnf_cntrl in enumerate(nd['hnf_cntrls']):
             hnf_cntrl.metaRnfMachineVersion = nd['meta_rnf_cntrls'][sid].version
             if _ha_profile == 'ha-vi':

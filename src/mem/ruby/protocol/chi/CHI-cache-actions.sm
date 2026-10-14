@@ -904,6 +904,18 @@ action(Initiate_ReadUnique_HitUpstream, desc="") {
     if (tbe.epProxyOp == EpProxyOp:RecallUnique) {
       tbe.actions.push(Event:WaitCompAck);
       tbe.actions.pushNB(Event:SendCompUCResp);
+    } else if (ubcc_ru_combine &&
+               tbe.epProxyOp == EpProxyOp:NoProxyOp) {
+      // No real local holder exists. Home's opt-in existing-sharer RU
+      // admission returns data AND uniqueness only after all other sharers
+      // acknowledge invalidation. Do not re-register a shared EP or issue an
+      // upgrade snoop: this transaction has exactly one Clear commit.
+      tbe.use_DMT := false;
+      tbe.epRuCombined := true;
+      tbe.is_stale := false;
+      tbe.actions.push(Event:SendReadNoSnp);
+      tbe.actions.push(Event:WaitCompAck);
+      tbe.actions.pushNB(Event:SendCompData);
     } else {
       // Data and permission are separate here. Fetch a clean shared snapshot,
       // then snoop EP-RNF so its existing OuterUpgradeReq path performs the
@@ -1982,6 +1994,13 @@ action(Send_ReadNoSnp, desc="") {
     out_msg.Destination.add(mapAddressToDownstreamMachine(tbe.addr));
     out_msg.dataToFwdRequestor := false;
     setUbccSideband(tbe, out_msg);
+    if (tbe.epRuCombined) {
+      assert(tbe.reqType == CHIRequestType:ReadUnique);
+      assert(out_msg.ubcc_needed_perm == 1);
+      // Match the original fallback's lossless-Clear publication point.
+      // The flag is retained in the retry envelope by allowRequestRetry.
+      out_msg.ubcc_publish_on_data := true;
+    }
     allowRequestRetry(tbe, out_msg);
   }
 }

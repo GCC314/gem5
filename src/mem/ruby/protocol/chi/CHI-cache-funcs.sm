@@ -434,6 +434,7 @@ void initializeTBE(TBE tbe, Addr addr, int storSlot) {
 
   tbe.is_stale := false;
   tbe.epReadUniqueFallback := false;
+  tbe.epRuCombined := false;
   tbe.haStoreExternalHit := false;
   tbe.haStoreMissFill := false;
   tbe.ubccIngressSocket := 0;

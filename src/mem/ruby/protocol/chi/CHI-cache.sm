@@ -43,6 +43,8 @@ structure(EPBackend, external="yes") {
 machine(MachineType:Cache, "Cache coherency protocol") :
   EPBackend * ha_node_backend;
   bool ha_node_observer := "False";
+  // Opt-in combined data/unique transaction for an EP-only directory hit.
+  bool ubcc_ru_combine := "False";
   int ha_home_socket := 0;
   // Sequencer to insert Load/Store requests.
   // May be null if this is not a L1 cache
@@ -811,6 +813,7 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     bool is_repl_hazard, desc="Snoop hazard with an outstanding writeback request";
     bool is_stale,      desc="Request is now stale because of a snoop hazard";
     bool epReadUniqueFallback, default="false", desc="ReadUnique is using shared-data then EP-RNF upgrade fallback";
+    bool epRuCombined, default="false", desc="EP-only miss uses one data-bearing outer RU and Clear";
 
     // Tracks requests sent downstream
     CHIRequestType pendReqType, desc="Sent request type";
