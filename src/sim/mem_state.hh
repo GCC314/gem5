@@ -251,6 +251,21 @@ class MemState : public Serializable
      */
     std::string printVmaList();
 
+    // Read-only inspection for the opt-in P3 syscall-buffer fault handler.
+    // VMA reservation is distinct from an instantiated page-table entry.
+    bool inspectRegion(Addr address, Addr &begin, Addr &end,
+                       std::string &name, bool &file_backed)
+    {
+        for (auto &vma : _vmaList) {
+            if (vma.contains(address)) {
+                begin = vma.start(); end = vma.end(); name = vma.getName();
+                file_backed = vma.hasHostBuf();
+                return true;
+            }
+        }
+        return false;
+    }
+
   private:
     /**
      * @param

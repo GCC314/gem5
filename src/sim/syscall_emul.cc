@@ -76,6 +76,11 @@ warnUnsupportedOS(std::string syscall_name)
 SyscallReturn
 unimplementedFunc(SyscallDesc *desc, ThreadContext *tc)
 {
+    const char *p3 = std::getenv("P3_PERSISTENT_DEVICE");
+    if (p3 && std::string(p3) == "1") {
+        inform("[P3-ENOSYS] unimplemented op=%s num=%d", desc->name(), desc->num());
+        return -ENOSYS;
+    }
     fatal("syscall %s (#%d) unimplemented.", desc->name(), desc->num());
 }
 

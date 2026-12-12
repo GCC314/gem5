@@ -41,6 +41,8 @@
 
 #include "cpu/o3/thread_context.hh"
 
+#include <cstdlib>
+
 #include "debug/O3CPU.hh"
 
 namespace gem5
@@ -52,6 +54,7 @@ namespace o3
 void
 ThreadContext::takeOverFrom(gem5::ThreadContext *old_context)
 {
+    thread->noSquashFromTC = true;
     gem5::takeOverFrom(*this, *old_context);
 
     getIsaPtr()->takeOverFrom(this, old_context);
@@ -76,6 +79,12 @@ ThreadContext::activate()
     thread->lastActivate = curTick();
     thread->setStatus(gem5::ThreadContext::Active);
 
+    if (std::getenv("EP_LIFECYCLE_TRACE")) {
+        inform("[DEBUG-LIFECYCLE] event=activate cpu=%d context=%d "
+               "pc=%#lx tick=%lu", cpu->cpuId(), contextId(),
+               cpu->pcState(thread->threadId()).instAddr(), curTick());
+    }
+
     // status() == Suspended
     cpu->activateContext(thread->threadId());
 }
@@ -94,11 +103,31 @@ ThreadContext::suspend()
         return;
     }
 
+    if (std::getenv("EP_LIFECYCLE_TRACE")) {
+        inform("[DEBUG-LIFECYCLE] event=suspend cpu=%d context=%d "
+               "pc=%#lx tick=%lu", cpu->cpuId(), contextId(),
+               cpu->pcState(thread->threadId()).instAddr(), curTick());
+    }
+
+    notifyContextLifecycle("suspend");
+
     thread->lastActivate = curTick();
     thread->lastSuspend = curTick();
 
     thread->setStatus(gem5::ThreadContext::Suspended);
     cpu->suspendContext(thread->threadId());
+}
+
+void
+ThreadContext::notifyContextLifecycle(const char *origin)
+{
+    // Monitor invalidation is not an architectural register edit requiring a
+    // pipeline squash. In particular the held LL must deliver its old value
+    // without resurrecting its monitor after a context lifecycle transition.
+    const bool old = thread->noSquashFromTC;
+    thread->noSquashFromTC = true;
+    gem5::ThreadContext::notifyContextLifecycle(origin);
+    thread->noSquashFromTC = old;
 }
 
 void
@@ -109,6 +138,14 @@ ThreadContext::halt()
     if (thread->status() == gem5::ThreadContext::Halting ||
         thread->status() == gem5::ThreadContext::Halted)
         return;
+
+    if (std::getenv("EP_LIFECYCLE_TRACE")) {
+        inform("[DEBUG-LIFECYCLE] event=halt cpu=%d context=%d "
+               "pc=%#lx tick=%lu", cpu->cpuId(), contextId(),
+               cpu->pcState(thread->threadId()).instAddr(), curTick());
+    }
+
+    notifyContextLifecycle("halt");
 
     // the thread is not going to halt/terminate immediately in this cycle.
     // The thread will be removed after an exit trap is processed

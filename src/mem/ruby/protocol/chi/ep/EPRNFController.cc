@@ -1,4 +1,5 @@
 #include "mem/ruby/protocol/chi/ep/EPRNFController.hh"
+#include <cstdlib>
 
 #include "base/logging.hh"
 #include "debug/RubyCHIGeneric.hh"
@@ -157,21 +158,47 @@ EPController::wakeup()
     bool pending = false;
 
     DPRINTF(RubyCHIGeneric, "EP node_id=%d: wakeup checking messages\n", _nodeId);
-    pending = pending || receiveAllRdyMessages<CHIResponseMsg>(rspIn,
+    pending = receiveAllRdyMessages<CHIResponseMsg>(rspIn,
          [this](const CHIResponseMsg* msg){ return recvResponseMsg(msg); });
 
-    pending = pending || receiveAllRdyMessages<CHIDataMsg>(datIn,
-         [this](const CHIDataMsg* msg){ return recvDataMsg(msg); });
+    pending = receiveAllRdyMessages<CHIDataMsg>(datIn,
+         [this](const CHIDataMsg* msg){ return recvDataMsg(msg); }) || pending;
 
-    pending = pending || receiveAllRdyMessages<CHIRequestMsg>(snpIn,
-         [this](const CHIRequestMsg* msg){ return recvSnoopMsg(msg); });
+    pending = receiveAllRdyMessages<CHIRequestMsg>(snpIn,
+         [this](const CHIRequestMsg* msg){ return recvSnoopMsg(msg); }) || pending;
 
-    pending = pending || receiveAllRdyMessages<CHIRequestMsg>(reqIn,
-         [this](const CHIRequestMsg* msg){ return recvRequestMsg(msg); });
+    pending = receiveReadyRequests() || pending;
 
     if (pending) {
         scheduleEvent(Cycles(1));
     }
+}
+
+bool
+EPController::receiveReadyRequests()
+{
+    // A full same-line demand queue must not hide a later internal publication
+    // needed by its head. Scan the finite current network-buffer snapshot;
+    // recycle blocked demand without letting a younger demand on that line
+    // overtake it. Recovery has separate admission at EP-SNF.
+    const auto now = curTick();
+    const auto budget = reqIn->getSize(now);
+    std::set<Addr> blocked;
+    bool pending = false;
+    for (unsigned n = 0; n < budget && reqIn->isReady(now); ++n) {
+        const auto *msg = dynamic_cast<const CHIRequestMsg*>(reqIn->peek());
+        assert(msg);
+        const bool recovery = msg->m_ubcc_internal_writeback ||
+                              msg->m_ep_proxy_op != CHI::EpProxyOp_NoProxyOp;
+        if ((!recovery && blocked.count(msg->m_addr)) || !recvRequestMsg(msg)) {
+            if (!recovery) blocked.insert(msg->m_addr);
+            reqIn->recycle(now, cyclesToTicks(Cycles(1)));
+            pending = true;
+        } else {
+            reqIn->dequeue(now);
+        }
+    }
+    return pending;
 }
 
 void
@@ -261,7 +288,7 @@ EPRNFController::EPRNFController(const Params &p)
     _upgradeRetryMaxResends(p.upgrade_retry_max_resends),
     _numCacheControllers(0),
     _numSockets(p.downstream_destinations.size()),
-    _addrMap(p.num_nodes, _numSockets, 128ULL * 1024 * 1024),
+    _addrMap(p.num_nodes, _numSockets, cc::config::dsmSegmentBytes()),
     _lastChiRequestSendTick(MaxTick),
     _pendingHnResponseCount(0),
     _delayedResolvedCount(0)
@@ -914,6 +941,11 @@ EPRNFController::handleSnpCleanInvalid(const CHIRequestMsg *msg)
         //   (2) the later notifyUpgradeAckReady() -> receiveUpgradeAck()
         //       callback finds its context instead of losing it.
         UpgradePending pending;
+        const char *session = std::getenv("M1_SESSION_ID");
+        pending.order.stream = {session ? std::strtoull(session, nullptr, 0) : 1,
+            msg->m_outer_order_cpu, msg->m_outer_order_context,
+            msg->m_outer_order_generation};
+        pending.order.seq = msg->m_outer_order_seq;
         pending.valid = true;
         pending.linePa = msg->m_addr;
         pending.homeNode = homeNode;
@@ -1876,7 +1908,8 @@ EPRNFController::completeHeldUpgrade(uint64_t linePa, bool dropRecoveryResend)
         linePa, homeNode, upIt->second.sourceSocket, 1,
         UpgradeCause::LocalCleanUnique,
         epoch, reqId, &rejected, &notSharer, &homeDeferred,
-        dropRecoveryResend /*forceResend: retransmit same reqId on DROP*/);
+        dropRecoveryResend /*forceResend: retransmit same reqId on DROP*/,
+        upIt->second.order);
     fatal_if(epoch == 0 || reqId == 0,
              "EP_RNF node_id=%d: upgrade lacks stable tuple PA=0x%lx "
              "sourceSocket=%d epoch=%lu reqId=%lu", _nodeId, linePa,

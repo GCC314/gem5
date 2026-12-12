@@ -38,6 +38,7 @@
 
 structure(EPBackend, external="yes") {
   void observeHAHomeFinal(Addr address, int socket, bool present);
+  bool haBaseReadPending(Addr address);
 }
 
 machine(MachineType:Cache, "Cache coherency protocol") :
@@ -338,6 +339,7 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     // while a pre-grant demand TBE owns the line. Runs the control on a
     // snoop TBE (hazard) so the demand's protocol debt is preserved in place.
     CleanUnique_Hazard,          desc="", in_trans="yes";
+    HAReadRecall_Hazard,         desc="HA recall interrupting its dependent base-read", in_trans="yes";
     // UBCC invalidate-first: resume a demand that was suspended under a
     // control hazard. Restores to BUSY_BLKD so both a pre-ReadNoSnp demand
     // (SendReadNoSnp) and a post-ReadNoSnp demand (SendCompData) can continue.
@@ -733,6 +735,12 @@ machine(MachineType:Cache, "Cache coherency protocol") :
     // request, etc.). Not all transactions have this field set if they are not
     // triggered directly by a demand request from CPU.
     RequestPtr seqReq,      default="nullptr", desc="Pointer to original request from CPU/sequencer";
+    uint64_t outer_order_seq, default="0", desc="Architectural parent sequence";
+    uint32_t outer_order_cpu, default="0", desc="Architectural parent PE";
+    uint32_t outer_order_context, default="0", desc="Architectural parent context";
+    uint64_t outer_order_generation, default="0", desc="Architectural parent generation";
+    bool outer_order_acquire, default="false", desc="RCsc acquire";
+    bool outer_order_release, default="false", desc="Release access";
     bool isSeqReqValid,     default="false",   desc="Set if seqReq is valid (not nullptr)";
 
     // Transaction state information

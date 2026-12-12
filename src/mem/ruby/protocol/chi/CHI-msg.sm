@@ -129,6 +129,13 @@ structure(CHIRequestMsg, desc="", interface="Message") {
   bool is_remote_pf,        desc="Request generated a prefetcher in another cache";
 
   WriteMask atomic_op,      desc="Atomic Operation Wrapper";
+  AtomicDescriptor atomicDescriptor, desc="Typed descriptor; DSM requests park before CHI";
+  uint64_t outer_order_seq, default="0", desc="Architectural parent sequence";
+  uint32_t outer_order_cpu, default="0", desc="Architectural parent PE";
+  uint32_t outer_order_context, default="0", desc="Architectural parent context";
+  uint64_t outer_order_generation, default="0", desc="Architectural parent generation";
+  bool outer_order_acquire, default="false", desc="RCsc acquire";
+  bool outer_order_release, default="false", desc="Release access";
 
   bool usesTxnId,       desc="True if using a Transaction ID", default="false";
   Addr txnId,           desc="Transaction ID", default="0";

@@ -344,6 +344,21 @@ in_port(reqRdyPort, CHIRequestMsg, reqRdy, rank=3,
         DirEntry dir_entry := getDirEntry(in_msg.addr);
         bool ubccHazardTriggered := false;
 
+        // Only HA: Home cannot grant this in-flight base read until its
+        // owner probe returns. Preserve the demand TBE and run the probe on
+        // a separate control TBE, rather than queueing it behind that demand.
+        if (ha_node_observer && is_HN &&
+            in_msg.ep_proxy_op == EpProxyOp:RecallShared &&
+            is_valid(tbe) && tbe.is_req_tbe &&
+            tbe.epProxyOp == EpProxyOp:NoProxyOp &&
+            (tbe.state == State:BUSY_INTR || tbe.state == State:BUSY_BLKD) &&
+            tbe.expected_snp_resp.hasExpected() == false &&
+            ha_node_backend.haBaseReadPending(in_msg.addr) &&
+            storSnpTBEs.areNSlotsAvailable(1)) {
+          trigger(Event:HAReadRecall_Hazard, in_msg.addr, cache_entry, tbe);
+          ubccHazardTriggered := true;
+        }
+
         // Special case for possibly stale writebacks or evicts
         if (in_msg.type == CHIRequestType:WriteBackFull) {
           if (is_invalid(dir_entry) || (dir_entry.ownerExists == false) ||

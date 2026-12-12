@@ -53,6 +53,8 @@ external_type(Tick, primitive="yes", default="0");
 external_type(RequestPtr, primitive="yes", default="nullptr");
 external_type(RequestorID, primitive="yes");
 external_type(prefetch::Base, primitive="yes");
+external_type(AtomicDescriptor, primitive="yes");
+bool outerAtomicAddress(Addr address);
 
 structure(WriteMask, external="yes", desc="...") {
   void clear();

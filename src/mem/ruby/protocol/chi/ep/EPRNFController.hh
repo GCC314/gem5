@@ -128,6 +128,7 @@ class EPController : public AbstractController
     virtual bool recvDataMsg(const CHIDataMsg *msg) = 0;
 
   private:
+    bool receiveReadyRequests();
     template<typename MsgType>
     bool receiveAllRdyMessages(MessageBuffer *buffer,
                         const std::function<bool(const MsgType*)> &callback)
@@ -514,6 +515,7 @@ class EPRNFController : public EPController
      * SnpResp_I is deferred until OuterUpgradeAck(true) arrives.
      */
     struct UpgradePending {
+        cc::order::Stamp order{};
         bool valid;
         uint64_t linePa;
         int homeNode;

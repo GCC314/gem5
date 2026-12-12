@@ -165,6 +165,9 @@ class ROB
     /** Re-adjust ROB partitioning. */
     void resetEntries();
 
+    /** Drop every unretired entry owned by a single parked thread. */
+    void haltThread(ThreadID tid);
+
     /** Number of entries needed For 'num_threads' amount of threads. */
     int entryAmount(ThreadID num_threads);
 

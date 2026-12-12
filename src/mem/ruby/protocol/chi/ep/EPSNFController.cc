@@ -1,6 +1,7 @@
 #include "mem/ruby/protocol/chi/ep/EPSNFController.hh"
 
 #include <cstring>
+#include <cstdlib>
 
 #include "base/logging.hh"
 #include "debug/RubyCHIGeneric.hh"
@@ -20,6 +21,18 @@ namespace ruby
 {
 
 using namespace CHI;
+
+static cc::order::Stamp
+requestOrder(const CHI::CHIRequestMsg *msg)
+{
+    cc::order::Stamp order;
+    const char *session = std::getenv("M1_SESSION_ID");
+    order.stream = {session ? std::strtoull(session, nullptr, 0) : 1,
+        msg->m_outer_order_cpu, msg->m_outer_order_context,
+        msg->m_outer_order_generation};
+    order.seq = msg->m_outer_order_seq;
+    return order;
+}
 
 // ---- SimObject param → static locals (set by EPSNFController::init) ----
 static uint64_t s_retry_cycles = 0;        // from _params.retry_cycles
@@ -123,7 +136,7 @@ EPSNFController::wakeup()
             int homeNode = -1;
             int grantResult = _backend->handleRemoteMiss(
                 it->linePa, it->neededPerm, it->writeIntent,
-                it->ingressSocket, homeNode);
+                it->ingressSocket, homeNode, it->order);
             if (grantResult >= 0) {
                 // Grant succeeded — send CompData (same as normal flow)
                 NetDest hnDest(m_ruby_system);
@@ -242,6 +255,7 @@ EPSNFController::allocateWriteIdentity()
 bool
 EPSNFController::recvRequestMsg(const CHIRequestMsg *msg)
 {
+    const auto order = requestOrder(msg);
     DPRINTF(RubyCHIGeneric, "[DEBUG-EPSNF-RECV] EP_SNF node_id=%d recvRequestMsg type=%s addr=0x%lx\n",
             _nodeId, msg->m_type, msg->m_addr);
     DPRINTF(RubyEP, "EP_SNF node_id=%d recvRequestMsg type=%d addr=0x%lx "
@@ -260,9 +274,8 @@ EPSNFController::recvRequestMsg(const CHIRequestMsg *msg)
         _backend->checkDsmAddr(msg->m_addr);
 
         PendingWrite pending;
+        pending.order = order;
         pending.sourceSocket = msg->m_ubcc_ingress_socket;
-        pending.dbid = allocateWriteIdentity();
-        pending.storeCommitId = pending.dbid;
         pending.originalTxnId = msg->m_txnId;
         pending.linePa = msg->m_addr;
         fatal_if(pending.sourceSocket < 0 ||
@@ -275,6 +288,10 @@ EPSNFController::recvRequestMsg(const CHIRequestMsg *msg)
         pending.disposition = static_cast<UBWriteDisposition>(
             msg->m_ubcc_write_disposition);
         pending.internalPublication = msg->m_ubcc_internal_writeback;
+        if (_pendingWrites.size() >= MaxPendingDemand + RecoveryReserve ||
+            (!pending.internalPublication &&
+             _pendingWrites.size() >= MaxPendingDemand))
+            return false;
         // The HN's actual InvalidateOnly TBE marks this sub-operation. Capture
         // the control identity once, before any publication retry; ordinary HN
         // maintenance on the same PA must never borrow this authorization.
@@ -380,6 +397,40 @@ EPSNFController::recvRequestMsg(const CHIRequestMsg *msg)
                     pending.permissionEpoch, pending.releaseRequester, pending.releaseEpoch,
                     pending.parentInvalidateReqId, pending.parentInvalidateEpoch, pending.expectedMask);
         }
+        // Order architectural stores at request acceptance, not at data-ready
+        // time. Internal recall publications must bypass this queue: they can
+        // be prerequisites of the head store's permission transaction.
+        if (!pending.internalPublication) {
+            if (!_backend->canEnqueueStoreCommit(
+                    pending.homePa, pending.homeNode, pending.homeSocket)) {
+                _backend->noteStoreQueueBackpressure(pending.linePa,
+                                                     pending.sourceSocket);
+                // Do not allocate a new identity while the network retries a
+                // rejected request. DBIDResp is the admission boundary.
+                scheduleEvent(Cycles(1));
+                return false;
+            }
+        }
+        pending.dbid = allocateWriteIdentity();
+        pending.storeCommitId = pending.dbid;
+        if (!pending.internalPublication) {
+            fatal_if(!_backend->enqueueStoreCommit(
+                pending.homePa, pending.homeNode, pending.homeSocket,
+                pending.sourceSocket, pending.storeCommitId),
+                "StoreCommit capacity changed during admission");
+        }
+        if (pending.order.seq) {
+            fatal_if(!_backend->bindOuterChild(pending.order, cc::order::Child{
+                pending.internalPublication ? cc::order::ChildKind::Publication :
+                                               cc::order::ChildKind::StoreCommit,
+                static_cast<uint16_t>(pending.homeNode),
+                static_cast<uint16_t>(pending.homeSocket),
+                static_cast<uint16_t>(pending.sourceSocket), pending.storeCommitId}),
+                "Store/publication child capacity exhausted");
+        }
+        if (!pending.internalPublication)
+            _backend->traceOuterQueue("ADMIT", pending.order, pending.storeCommitId,
+                                      pending.linePa, pending.sourceSocket);
         _pendingWrites.emplace(pending.dbid, pending);
 
         // ── Phase C4 trace point 2: WriteNoSnp receipt ──
@@ -436,6 +487,10 @@ EPSNFController::recvRequestMsg(const CHIRequestMsg *msg)
     }
 
     _backend->checkDsmAddr(msg->m_addr);
+    if (_retryQueue.size() >= MaxPendingDemand ||
+        _pendingResponses.size() + _pendingData.size() +
+            _deferredCompData.size() >= MaxPendingDemand * dataMsgsPerLine)
+        return false;
 
     if (msg->m_ep_proxy_op == EpProxyOp_RecallUnique) {
         inform(
@@ -489,7 +544,7 @@ EPSNFController::recvRequestMsg(const CHIRequestMsg *msg)
     int grantResult = internalRecall
         ? static_cast<int>(OuterGrantType::GlobalGrantShared)
         : _backend->handleRemoteDemandMiss(
-              msg->m_addr, neededPerm, writeIntent, ingressSocket, homeNode);
+              msg->m_addr, neededPerm, writeIntent, ingressSocket, homeNode, order);
 
     // Q3: If grant blocked, queue for retry instead of sending stale data
     if (grantResult < 0) {
@@ -501,6 +556,7 @@ EPSNFController::recvRequestMsg(const CHIRequestMsg *msg)
              _nodeId, msg->m_addr, grantResult, neededPerm, (int)writeIntent,
              _retryQueue.size() + 1, (unsigned long long)curTick());
         EPSNFController::RetryEntry entry;
+        entry.order = order;
         entry.linePa = msg->m_addr;
         entry.neededPerm = neededPerm;
         entry.writeIntent = writeIntent;
@@ -566,6 +622,7 @@ EPSNFController::recvRequestMsg(const CHIRequestMsg *msg)
                     "deferring to retry queue\n",
                     _nodeId, static_cast<int>(grantSource));
             EPSNFController::RetryEntry entry;
+            entry.order = order;
             entry.linePa = msg->m_addr;
             entry.neededPerm = neededPerm;
             entry.writeIntent = writeIntent;
@@ -869,6 +926,15 @@ EPSNFController::recvDataMsg(const CHIDataMsg *msg)
             }
         }
         pending.receivedMask |= beatMask;
+        if (!pending.dataComplete && pending.receivedMask == pending.expectedMask) {
+            pending.dataReadyTick = _backend->outerStoreDataReady(
+                pending.order, pending.storeCommitId);
+            uint64_t value = 0;
+            std::memcpy(&value, pending.data, sizeof(value));
+            if (!pending.internalPublication)
+                _backend->traceOuterQueue("WIRE_DATA", pending.order,
+                    pending.storeCommitId, pending.linePa, pending.sourceSocket, value);
+        }
         pending.dataComplete = pending.receivedMask == pending.expectedMask;
         if (pending.dataComplete)
             scheduleEvent(Cycles(1));
@@ -903,12 +969,20 @@ EPSNFController::processPendingWrites()
         auto current = it++;
         const uint64_t transactionId = current->first;
         PendingWrite &pending = current->second;
-        if (!pending.dataComplete || pending.completionQueued) {
+        if (!pending.dataComplete || curTick() < pending.dataReadyTick ||
+            pending.completionQueued) {
             pendingWork |= !pending.completionQueued;
             continue;
         }
 
         if (!pending.granted) {
+            if (!pending.internalPublication &&
+                !_backend->storeCommitIsHead(
+                    pending.homePa, pending.homeNode, pending.homeSocket,
+                    pending.sourceSocket, pending.storeCommitId)) {
+                pendingWork = true;
+                continue;
+            }
             int result = -1;
             UBHAPermissionRespBody response;
             if (pending.haWrite) {
@@ -916,7 +990,8 @@ EPSNFController::processPendingWrites()
                     pending.homePa, HAOperation::Write,
                     pending.permissionEpoch, pending.expectedMask, pending.data,
                     pending.homeNode, pending.homeSocket,
-                    pending.permissionReqId, response, pending.sourceSocket);
+                    pending.permissionReqId, response, pending.sourceSocket,
+                    false, pending.order);
             } else {
                 if (pending.replacementOwnerRelease) {
                     pending.permissionReqId = pending.storeCommitId;
@@ -979,6 +1054,11 @@ EPSNFController::processPendingWrites()
                 std::memcpy(pending.data, response.data, 64);
             }
             pending.granted = true;
+            uint64_t value = 0;
+            std::memcpy(&value, pending.data, sizeof(value));
+            if (!pending.internalPublication)
+                _backend->traceOuterQueue("APPLY", pending.order,
+                    pending.storeCommitId, pending.linePa, pending.sourceSocket, value);
         }
 
         completePendingWrite(transactionId, pending);
@@ -1034,6 +1114,19 @@ EPSNFController::completePendingWrite(uint64_t transactionId, PendingWrite &pend
                    "reqCount=%lu respCount=%lu ackCount=%lu tick=%lu\n",
                     _nodeId, done.linePa, done.permissionReqId, _writeReqCount,
                    _writeRespCount, _writeAckCount, curTick());
+        }
+        if (!done.internalPublication) {
+            _backend->traceOuterQueue("COMPLETE", done.order, done.storeCommitId,
+                                      done.linePa, done.sourceSocket);
+            _backend->completeStoreCommit(
+                done.homePa, done.homeNode, done.homeSocket,
+                done.sourceSocket, done.storeCommitId);
+        } else {
+            _backend->finishOuterChild(cc::order::Child{
+                cc::order::ChildKind::Publication,
+                static_cast<uint16_t>(done.homeNode),
+                static_cast<uint16_t>(done.homeSocket),
+                static_cast<uint16_t>(done.sourceSocket), done.storeCommitId});
         }
         _pendingWrites.erase(it);
     });

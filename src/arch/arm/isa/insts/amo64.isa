@@ -95,8 +95,10 @@ let {{
                 self.instFlags.extend(["IsReadBarrier", "IsWriteBarrier"])
             if self.flavor in ("release", "acquire_release"):
                 self.instFlags.append("IsWriteBarrier")
+                self.memFlags.append("Request::RELEASE")
             if self.flavor in ("acquire_release", "acquire"):
                 self.instFlags.append("IsReadBarrier")
+                self.memFlags.append("Request::ACQUIRE")
             if ret_op:
                 self.memFlags.append('Request::ATOMIC_RETURN_OP')
             else:
@@ -213,7 +215,15 @@ let {{
             opcode = opcode % {"suffix": self.suffix,
                                "type": self.tp ,
                                "dest": self.des,
-                               "op": op}
+                                "op": op}
+            if op in (OP_DICT['CAS'], OP_DICT['ADD'], OP_DICT['SWP']):
+                outer_op = {OP_DICT['CAS']: 0, OP_DICT['ADD']: 1, OP_DICT['SWP']: 2}[op]
+                outer_order = {'normal': 0, 'acquire': 1, 'release': 2,
+                               'acquire_release': 3}[self.flavor]
+                opcode += ('amo_op->outerAtomic = {true, %d, %d, %d, %d, '
+                           'uint64_t(Mem%s), uint64_t(valRs)};\n' %
+                           (outer_op, self.size, outer_order,
+                            1 if outer_order in (1, 3) else 0, self.suffix))
             self.codeBlobs['amo_code'] = opcode
             accCode = "Mem%(suffix)s = cSwap(%(result)s,"\
                       " isBigEndian64(xc->tcBase()));"
@@ -413,6 +423,12 @@ let {{
 
             opcode = opcode % { "suffix" : self.suffix,
                     "type": self.tp , "result": self.res, "op": op}
+            if op in (OP_DICT['ADD'], OP_DICT['SWP']):
+                outer_op = 1 if op == OP_DICT['ADD'] else 2
+                outer_order = {'normal': 0, 'acquire': 1, 'release': 2,
+                               'acquire_release': 3}[self.flavor]
+                opcode += ('amo_op->outerAtomic = {true, %d, %d, %d, 0, 0, '
+                           'uint64_t(val)};\n' % (outer_op, self.size, outer_order))
             self.codeBlobs['amo_code'] = opcode
             accCode = "Mem%(suffix)s = cSwap(%(dest)s,"\
                                        "isBigEndian64(xc->tcBase()));"

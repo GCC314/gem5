@@ -48,6 +48,7 @@
 
 #include <cassert>
 #include <climits>
+#include <cstdlib>
 
 #include "debug/RubyProtocol.hh"
 #include "debug/RubySlicc.hh"
@@ -64,6 +65,16 @@ namespace gem5
 
 namespace ruby
 {
+inline bool outerAtomicAddress(Addr address)
+{
+    const char *enabled=std::getenv("EP_SE_PRIMITIVES");
+    if((!enabled || enabled[0]!='1' || enabled[1]) &&
+       !Request::outerOrderEnabled()) return false;
+    // NodeAddressMap reserves low 256MiB for private/metadata memory; DSM
+    // follows it in every node view. Max topology is sixteen dual-socket nodes.
+    const Addr offset=address & ((1ULL<<40)-1);
+    return offset>=0x10000000ULL && offset<0x110000000ULL;
+}
 
 inline Cycles zero_time() { return Cycles(0); }
 

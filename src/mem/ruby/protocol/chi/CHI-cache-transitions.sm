@@ -402,6 +402,13 @@ transition({BUSY_INTR, BUSY_BLKD}, CleanUnique_Hazard, BUSY_BLKD) {
   ProcessNextState;
 }
 
+transition({BUSY_INTR, BUSY_BLKD}, HAReadRecall_Hazard, BUSY_BLKD) {
+  Initiate_Request_Hazard;
+  Initiate_HAReadRecall_Hazard;
+  Pop_ReqRdyQueue;
+  ProcessNextState;
+}
+
 // Resume the demand after its control hazard completed (CompAck received).
 // Target BUSY_BLKD: the demand's own action queue then picks the correct
 // next transition (SendReadNoSnp pre-grant, SendCompData post-grant).

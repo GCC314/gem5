@@ -41,16 +41,24 @@
 #include "arch/arm/linux/se_workload.hh"
 
 #include <sys/syscall.h>
+#include <cerrno>
 
 #include "arch/arm/linux/process.hh"
 #include "arch/arm/regs/misc.hh"
 #include "base/loader/object_file.hh"
 #include "base/trace.hh"
+#include "config/ruby_protocol_chi.hh"
+#include "cpu/base.hh"
 #include "cpu/thread_context.hh"
 #include "mem/se_translating_port_proxy.hh"
 #include "sim/sim_exit.hh"
 #include "sim/syscall_emul.hh"
 #include "sim/sync_wait.hh"
+#include "protocol/TestOnlyOrderDelivery.hh"
+
+#if RUBY_PROTOCOL_CHI
+#include "mem/ruby/protocol/chi/ep/EPBackend.hh"
+#endif
 
 namespace gem5
 {
@@ -181,6 +189,31 @@ switchCpuFunc(SyscallDesc *desc, ThreadContext *tc)
            curTick());
     exitSimLoopNow("switchcpu");
     return 0;
+}
+
+static SyscallReturn
+phase1ControlFunc(SyscallDesc *desc, ThreadContext *tc, uint64_t operation,
+                  uint64_t round, uint64_t argument)
+{
+    // TC254 uses the real lifecycle ABI on these operation numbers. Other
+    // order cases keep op 6/7/8 for injection/measurement/test-only delivery.
+    const char *order_tc = std::getenv("EP_ORDER_TC");
+    if (order_tc && std::string(order_tc) == "254")
+        return tc->getCpuPtr()->phase1Control(tc->threadId(), operation, round,
+                                             argument);
+    // TEST-ONLY: op=8 adds no application ABI without the host-side opt-in.
+    if (operation == 8 && !cc::testonly::enabled()) return -EOPNOTSUPP;
+#if RUBY_PROTOCOL_CHI
+    if (operation == 8)
+        return ruby::EPBackend::armTestOnlyOrderDelivery(tc->contextId(), tc->cpuId(), round, argument);
+    if (operation == 7)
+        return ruby::EPBackend::markOuterMeasurement(tc->contextId(), tc->cpuId(), round, argument);
+    if (operation == 6)
+        return ruby::EPBackend::armOuterOrderInjection(tc->contextId(), tc->cpuId(),
+                                                       round, argument);
+#endif
+    return tc->getCpuPtr()->phase1Control(tc->threadId(), operation, round,
+                                         argument);
 }
 
 class SyscallTable32 : public SyscallDescTable<EmuLinux::SyscallABI32>
@@ -535,6 +568,7 @@ class SyscallTable32 : public SyscallDescTable<EmuLinux::SyscallABI32>
               {base + 435, "clone3", clone3Func<ArmLinux32>},
                {base + 436, "sync_wait", syncWaitFunc<EmuLinux::SyscallABI32>},
                {base + 437, "switch_cpu", switchCpuFunc},
+               {base + 438, "phase1_control", phase1ControlFunc},
           })
     {}
 };
@@ -832,6 +866,7 @@ class SyscallTable64 : public SyscallDescTable<EmuLinux::SyscallABI64>
                {base + 435, "clone3", clone3Func<ArmLinux64>},
                {base + 436, "sync_wait", syncWaitFunc<EmuLinux::SyscallABI64>},
                {base + 437, "switch_cpu", switchCpuFunc},
+               {base + 438, "phase1_control", phase1ControlFunc},
                {base + 1024, "open", openFunc<ArmLinux64>},
                {base + 1025, "link"},
                {base + 1026, "unlink", unlinkFunc},
@@ -926,7 +961,16 @@ EmuLinux::syscall(ThreadContext *tc)
         if (!desc)
             desc = syscallDescs64Low.get(num, false);
         if (!desc)
+            desc = privSyscallDescs64.get(num, false);
+        if (!desc) {
+            const char *p3 = std::getenv("P3_PERSISTENT_DEVICE");
+            if (p3 && std::string(p3) == "1") {
+                inform("[P3-ENOSYS] unknown syscall=%d", num);
+                tc->setReg(int_reg::X0, static_cast<uint64_t>(-ENOSYS));
+                return;
+            }
             desc = privSyscallDescs64.get(num);
+        }
     } else {
         int num = tc->getReg(int_reg::R7);
         desc = syscallDescs32Low.get(num, false);

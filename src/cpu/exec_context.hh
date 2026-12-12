@@ -151,6 +151,13 @@ class ExecContext
      */
     virtual Fault initiateMemMgmtCmd(Request::Flags flags) = 0;
 
+    /** Fence completion uses the regular timing response, so snoops remain live. */
+    virtual Fault initiateOuterFence(bool dsb, uint8_t option,
+                                    Request::Flags extra = 0)
+    {
+        return initiateMemMgmtCmd(Request::outerFenceFlags(dsb, option) | extra);
+    }
+
     /**
      * For atomic-mode contexts, perform an atomic memory write operation.
      * For timing-mode contexts, initiate a timing memory write operation.

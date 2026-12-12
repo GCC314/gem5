@@ -280,6 +280,8 @@ class CPU : public BaseCPU
 
     /** Takes over from another CPU. */
     void takeOverFrom(BaseCPU *oldCPU) override;
+    void phase1ContextMoved(ThreadID thread) override;
+    void phase1HaltContext(ThreadID thread) override;
 
     void verifyMemoryMode() const override;
 

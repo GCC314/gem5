@@ -44,6 +44,7 @@ class EPSNFController : public EPController
     // this is also the store's permission context: the final line is assembled
     // here and is not published to memory until its own HA Write is granted.
     struct PendingWrite {
+        cc::order::Stamp order{};
         uint64_t dbid = 0;
         uint64_t storeCommitId = 0;
         uint64_t originalTxnId = 0;
@@ -61,6 +62,7 @@ class EPSNFController : public EPController
         int releaseRequester = -1;
         uint64_t releaseEpoch = 0;
         bool dataComplete = false;
+        Tick dataReadyTick = 0;
         bool granted = false;
         bool completionQueued = false;
         uint64_t homePa = 0;
@@ -81,6 +83,7 @@ class EPSNFController : public EPController
 
     // Q3: Retry queue for blocked grants
     struct RetryEntry {
+        cc::order::Stamp order{};
         uint64_t linePa;
         int neededPerm;
         bool writeIntent;
@@ -91,6 +94,8 @@ class EPSNFController : public EPController
         bool publishOnData;
     };
     std::deque<RetryEntry> _retryQueue;
+    static constexpr size_t MaxPendingDemand = 4096;
+    static constexpr size_t RecoveryReserve = 256;
 
     // Q3: Deferred CompData sends (1-tick delay for TBE race fix)
     struct PendingDataOutput {

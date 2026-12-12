@@ -144,6 +144,8 @@ SimpleThread::suspend()
     if (status() == ThreadContext::Suspended)
         return;
 
+    notifyContextLifecycle("suspend");
+
     lastActivate = curTick();
     lastSuspend = curTick();
     _status = ThreadContext::Suspended;
@@ -156,6 +158,8 @@ SimpleThread::halt()
 {
     if (status() == ThreadContext::Halted)
         return;
+
+    notifyContextLifecycle("halt");
 
     _status = ThreadContext::Halted;
     baseCpu->haltContext(_threadId);

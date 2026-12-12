@@ -160,6 +160,7 @@ class ThreadContext : public gem5::ThreadContext
 
     /** Set the status to Halted. */
     void halt() override;
+    void notifyContextLifecycle(const char *origin) override;
 
     /** Takes over execution of a thread from another CPU. */
     void takeOverFrom(gem5::ThreadContext *old_context) override;

@@ -67,6 +67,14 @@
 #include "sim/faults.hh"
 #include "sim/stat_control.hh"
 #include "sim/system.hh"
+#include "config/ruby_protocol_chi.hh"
+#if RUBY_PROTOCOL_CHI
+#include "mem/ruby/system/Sequencer.hh"
+// Observation only: carry the actual snoop origin through the LOCKFLAG hook.
+static thread_local const char *llscClearOrigin = "lockflag_clear";
+static thread_local gem5::Addr llscClearPa = 0;
+static thread_local const char *llscClearCmd = "LOCKFLAG";
+#endif
 
 namespace gem5
 {
@@ -713,6 +721,16 @@ void
 ISA::setMiscRegNoEffect(RegIndex idx, RegVal val)
 {
     assert(idx < NUM_MISCREGS);
+#if RUBY_PROTOCOL_CHI
+    // Generic O3 committed LOCKFLAG writes are bookkeeping, not owner release.
+    // CLREX/exception and snoops carry explicit origins below.
+    if(idx==MISCREG_LOCKFLAG && tc) {
+        ruby::Sequencer::observeLLSCLockflag(tc->contextId(), val);
+        if(!val) ruby::Sequencer::clearOuterMonitorContext(tc->contextId(),
+            llscClearOrigin, tc->pcState().instAddr(), llscClearPa, llscClearCmd,
+            readMiscRegNoEffect(MISCREG_LOCKFLAG), val);
+    }
+#endif
 
     const auto &reg = lookUpMiscReg[idx]; // bit masks
     const auto &map = getMiscIndices(idx);
@@ -1838,7 +1856,13 @@ lockedSnoopHandler(ThreadContext *tc, XC *xc, PacketPtr pkt,
     if (locked_addr == snoop_addr) {
         DPRINTF(LLSC, "%s: address match, clearing lock and signaling sev\n",
                 tc->getCpuPtr()->name());
+#if RUBY_PROTOCOL_CHI
+        llscClearOrigin="snoop"; llscClearPa=pkt->getAddr(); llscClearCmd=pkt->cmdString().c_str();
+#endif
         xc->setMiscReg(MISCREG_LOCKFLAG, false);
+#if RUBY_PROTOCOL_CHI
+        llscClearOrigin="lockflag_clear"; llscClearPa=0; llscClearCmd="LOCKFLAG";
+#endif
         // Implement ARMv8 WFE/SEV semantics
         sendEvent(tc);
         xc->setMiscReg(MISCREG_SEV_MAILBOX, true);
@@ -1880,7 +1904,13 @@ ISA::handleLockedSnoopHit()
 {
     DPRINTF(LLSC, "%s:  handling snoop lock hit address: %#x\n",
             tc->getCpuPtr()->name(), tc->readMiscReg(MISCREG_LOCKADDR));
+#if RUBY_PROTOCOL_CHI
+    llscClearOrigin="snoop"; llscClearPa=tc->readMiscReg(MISCREG_LOCKADDR); llscClearCmd="SnoopHit";
+#endif
     tc->setMiscReg(MISCREG_LOCKFLAG, false);
+#if RUBY_PROTOCOL_CHI
+    llscClearOrigin="lockflag_clear"; llscClearPa=0; llscClearCmd="LOCKFLAG";
+#endif
     tc->setMiscReg(MISCREG_SEV_MAILBOX, true);
 }
 
@@ -1890,7 +1920,13 @@ ISA::handleLockedSnoopHit(ExecContext *xc)
     DPRINTF(LLSC, "%s:  handling snoop lock hit address: %#x\n",
             xc->tcBase()->getCpuPtr()->name(),
             xc->readMiscReg(MISCREG_LOCKADDR));
+#if RUBY_PROTOCOL_CHI
+    llscClearOrigin="snoop"; llscClearPa=xc->readMiscReg(MISCREG_LOCKADDR); llscClearCmd="SnoopHit";
+#endif
     xc->setMiscReg(MISCREG_LOCKFLAG, false);
+#if RUBY_PROTOCOL_CHI
+    llscClearOrigin="lockflag_clear"; llscClearPa=0; llscClearCmd="LOCKFLAG";
+#endif
     xc->setMiscReg(MISCREG_SEV_MAILBOX, true);
 }
 
@@ -1909,6 +1945,10 @@ lockedWriteHandler(ThreadContext *tc, XC *xc, const RequestPtr &req,
     bool lock_flag = xc->readMiscReg(MISCREG_LOCKFLAG);
     Addr lock_addr = xc->readMiscReg(MISCREG_LOCKADDR) & cacheBlockMask;
     if (!lock_flag || (req->getPaddr() & cacheBlockMask) != lock_addr) {
+#if RUBY_PROTOCOL_CHI
+        ruby::Sequencer::recordFailedExclusive(tc->contextId(),req->getPaddr(),
+            lock_flag, lock_addr, tc->pcState().instAddr());
+#endif
         // Lock flag not set or addr mismatch in CPU;
         // don't even bother sending to memory system
         req->setExtraData(0);
@@ -1950,6 +1990,9 @@ ISA::handleLockedWrite(ExecContext *xc, const RequestPtr &req,
 void
 ISA::globalClearExclusive()
 {
+#if RUBY_PROTOCOL_CHI
+    ruby::Sequencer::clearOuterMonitorContext(tc->contextId(), "clrex");
+#endif
     // A spinlock would typically include a Wait For Event (WFE) to
     // conserve energy. The ARMv8 architecture specifies that an event
     // is automatically generated when clearing the exclusive monitor
@@ -1964,6 +2007,9 @@ ISA::globalClearExclusive()
 void
 ISA::globalClearExclusive(ExecContext *xc)
 {
+#if RUBY_PROTOCOL_CHI
+    ruby::Sequencer::clearOuterMonitorContext(xc->tcBase()->contextId(), "clrex");
+#endif
     // A spinlock would typically include a Wait For Event (WFE) to
     // conserve energy. The ARMv8 architecture specifies that an event
     // is automatically generated when clearing the exclusive monitor

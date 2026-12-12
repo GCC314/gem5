@@ -38,6 +38,7 @@
 #include "cpu/o3/bac.hh"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "arch/generic/pcstate.hh"
 #include "base/trace.hh"
@@ -156,6 +157,41 @@ BAC::clearStates(ThreadID tid)
 
     assert(ftq != nullptr);
     ftq->resetState(tid);
+}
+
+void
+BAC::haltThread(ThreadID tid)
+{
+    // A halted thread is never inserted again. Keep the real FTQ empty check,
+    // but leave the stage Idle so DrainManager can close a cold drain.
+    assert(ftq != nullptr);
+    assert(ftq->isEmpty(tid));
+    clearStates(tid);
+    bacStatus[tid] = Idle;
+}
+
+void
+BAC::suspendThread(ThreadID tid)
+{
+    assert(ftq != nullptr);
+    if (std::getenv("EP_LIFECYCLE_TRACE")) {
+        inform("[DEBUG-LIFECYCLE-BAC] event=suspend cpu=%d tid=%d status=%d "
+               "ftq_empty=%d tick=%lu", cpu->cpuId(), tid, (int)bacStatus[tid],
+               ftq->isEmpty(tid), curTick());
+    }
+    ftq->resetState(tid);
+    bacStatus[tid] = Idle;
+}
+
+void
+BAC::activateThread(ThreadID tid)
+{
+    if (std::getenv("EP_LIFECYCLE_TRACE")) {
+        inform("[DEBUG-LIFECYCLE-BAC] event=activate cpu=%d tid=%d status=%d "
+               "ftq_empty=%d tick=%lu", cpu->cpuId(), tid, (int)bacStatus[tid],
+               ftq->isEmpty(tid), curTick());
+    }
+    bacStatus[tid] = Running;
 }
 
 void

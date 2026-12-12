@@ -178,7 +178,9 @@ def create_ubcc_system(options, full_system, system, dma_ports, bootmem,
     # process owns. -1 (default) builds ALL nodes in one process (legacy
     # single-process mode, used for regression parity).
     local_node = int(_opt("ubcc_local_node", -1))
-    seg_size = DEFAULT_SEG_SIZE
+    seg_size = int(os.environ.get("DSM_SEGMENT_BYTES", DEFAULT_SEG_SIZE))
+    if seg_size not in (128 << 20, 2 << 30):
+        raise ValueError("DSM_SEGMENT_BYTES must be 128MiB or 2GiB")
     num_sockets = int(_opt("ubcc_num_sockets", 1))
     ubcc_epoch_bits = int(_opt("ubcc_epoch_bits", 64))
     ubcc_bf_bytes = int(_opt("ubcc_bf_bytes", 65536))

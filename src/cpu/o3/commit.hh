@@ -179,6 +179,10 @@ class Commit
     /** Clear all thread-specific states */
     void clearStates(ThreadID tid);
 
+    /** Terminal cleanup for a parked test context whose pipeline may still
+     * contain unretired instructions. Only valid for a single-thread CPU. */
+    void haltThread(ThreadID tid);
+
     /** Initializes the draining of commit. */
     void drain();
 

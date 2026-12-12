@@ -142,6 +142,9 @@ class IEW
     /** Clear all thread-specific states */
     void clearStates(ThreadID tid);
 
+    /** Terminal cleanup for a thread that will not be re-inserted. */
+    void haltThread(ThreadID tid);
+
     /** Sets main time buffer used for backwards communication. */
     void setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr);
 
@@ -226,6 +229,9 @@ class IEW
 
     /** Returns if the LSQ has any stores to writeback. */
     bool hasStoresToWB(ThreadID tid) { return ldstQueue.hasStoresToWB(tid); }
+    bool hasUnsentStoresToWB(ThreadID tid) {
+        return ldstQueue.hasUnsentStoresToWB(tid);
+    }
 
     /** Check misprediction  */
     void checkMisprediction(const DynInstPtr &inst);

@@ -2,9 +2,13 @@
 #define __MEM_RUBY_PROTOCOL_CHI_EP_UBMSG_HH__
 
 #include <cstdint>
+#include <cstddef>
+#include <type_traits>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include "protocol/OuterOrder.hh"
+#include "protocol/RURecovery.hh"
 
 namespace cc
 {
@@ -136,6 +140,14 @@ enum class CoherenceMessageType : uint16_t {
     HAPresenceProbeReq = 34, // query/validate line presence at an HA participant
     HAPresenceProbeResp = 35,// typed presence result
     NetworkExit = 36,        // UBIO/networksim application-level shutdown
+    AtomicReq = 37,
+    AtomicResp = 38,
+    AtomicAck = 39,
+    ReservationReleaseReq = 40,
+    ReservationReleaseResp = 41,
+    OuterFenceReq = 42,
+    OuterFenceResp = 43,
+    DrainBegin = 44,         // leader asks every node to start local drain
 };
 
 // ---- Message Flags ----
@@ -151,6 +163,9 @@ enum CoherenceMessageFlags : uint32_t {
     CFLAG_PEER_EXIT_ACK   = 1u << 8,  // PeerExit ACK; clear means Notify
     CFLAG_NETWORK_EXIT_ACK = 1u << 9, // NetworkExit ACK; clear means Request
     CFLAG_DEFERRED         = 1u << 10, // Request accepted into deferred replay
+    CFLAG_ATOMIC_CHILD     = 1u << 11,
+    CFLAG_LINE_RELEASED    = 1u << 12,
+    CFLAG_ORDER_INJECT     = 1u << 13,
 };
 
 // ---- Message Header (fixed envelope) ----
@@ -173,6 +188,7 @@ struct CoherenceMessageHeader {
     uint64_t seqNum;
     Tick enqueueTick;
     Tick readyTick;
+    cc::order::Stamp order{};
 
     CoherenceMessageHeader()
         : type(CoherenceMessageType::ReadReq),
@@ -188,6 +204,10 @@ struct CoherenceMessageHeader {
 // ---- Message Bodies (tagged union) ----
 struct UBReadReqBody {
     uint8_t neededPerm;   // 0=Shared, 1=Unique
+    uint8_t recoveryVersion=0, capabilities=0;
+    uint64_t parentReqId=0, parentEpoch=0;
+    uint32_t phaseGeneration=0;
+    cc::ru::After after{};
 
     UBReadReqBody() : neededPerm(0) {}
 };
@@ -205,6 +225,8 @@ struct UBReadRespBody {
     uint64_t committedEpoch;    // current committed home epoch
     uint64_t pendingInvMask;    // sharers still awaiting invalidation
     uint8_t grantData[64];      // optional recall-buffer payload for grant
+    uint8_t recoveryVersion=0;
+    cc::ru::ReadStatus status=cc::ru::ReadStatus::Grant;
 
     UBReadRespBody()
         : grantType(-1), dataSource(0), pendingInvCount(-1),
@@ -216,16 +238,24 @@ struct UBReadRespBody {
     }
 };
 
-struct UBRecallReqBody { /* no extra fields beyond header */ };
+struct AtomicChildContext {
+    uint64_t parentAtomicReqId = 0;
+    uint64_t parentSessionId = 0;
+    uint64_t predecessorEpoch = 0;
+    uint32_t monitorCpu = 0, monitorContext = 0;
+    uint64_t monitorGeneration = 0;
+};
+struct UBRecallReqBody : AtomicChildContext {};
 
 struct UBRecallRespBody {
     uint8_t data[64];  // F2: actual 64-byte cache line data
     UBRecallRespBody() { memset(data, 0, 64); }
+    AtomicChildContext child{};
 };
 
-struct UBInvalidateReqBody { /* no extra fields beyond header */ };
+struct UBInvalidateReqBody : AtomicChildContext {};
 
-struct UBInvalidateAckBody { /* no extra fields beyond header */ };
+struct UBInvalidateAckBody : AtomicChildContext {};
 
 enum class UBWritebackKind : uint8_t {
     OwnerWriteback = 0,
@@ -253,6 +283,7 @@ struct UBWritebackReqBody {
     // Optional InvalidateReq dependency; never an architectural owner epoch.
     uint64_t parentInvalidateReqId = 0;
     uint64_t parentInvalidateEpoch = 0;
+    cc::ru::After predecessor{};
 };
 
 struct UBWritebackRespBody {
@@ -260,7 +291,7 @@ struct UBWritebackRespBody {
     UBWritebackRespBody() : success(false) {}
 };
 
-struct UBEvictReqBody { /* no extra fields beyond header */ };
+struct UBEvictReqBody { cc::ru::After predecessor{}; };
 
 struct UBEvictRespBody {
     bool success;
@@ -270,6 +301,9 @@ struct UBEvictRespBody {
 struct UBUpgradeReqBody {
     uint8_t desiredPerm;
     uint8_t cause;   // 0=LocalCleanUnique, 1=LocalStoreUpgrade
+    uint8_t recoveryVersion=0;
+    uint64_t parentReadReqId=0, parentReadEpoch=0;
+    uint32_t phaseGeneration=0;
 
     UBUpgradeReqBody() : desiredPerm(0), cause(0) {}
 };
@@ -277,6 +311,7 @@ struct UBUpgradeReqBody {
 struct UBUpgradeRespBody {
     uint64_t upgradeTargetMask;  // frozen sharers snapshot for invalidation fanout
     uint64_t committedEpoch;     // current committed home epoch for ack validation
+    uint64_t grantEpoch=0;
     UBUpgradeRespBody() : upgradeTargetMask(0), committedEpoch(0) {}
 };
 
@@ -372,6 +407,11 @@ struct UBMetaRNFLineWriteRespBody {
 // permissionEpoch, byteMask, data[64]. Read uses mask zero; a full write uses
 // all ones; a partial write uses a non-zero proper subset. Explicit reserved
 // bytes make offsets independent of compiler-inserted interior padding.
+// reserved[0] == 1 on Write certifies all 64 uploaded bytes are valid: bytes
+// outside byteMask come from the requester's current local line. Only a self
+// singleton may use that base; other holder sets merge byteMask into Home/owner
+// data. With reserved[0] == 0 only byteMask bytes are valid. Read and the other
+// reserved bytes must be zero. The fixed wire layout is unchanged.
 struct UBHAPermissionReqBody {
     HAOperation operation;
     uint8_t reserved[7];
@@ -424,7 +464,106 @@ struct UBHAPresenceProbeRespBody {
           present(0), reserved{}, observedEpoch(0) {}
 };
 
+enum class AtomicOp : uint8_t {
+    CompareExchange = 0, FetchAdd = 1, Exchange = 2,
+    ReserveRead = 3, StoreConditional = 4,
+};
+enum class AtomicOrder : uint8_t { Relaxed, Acquire, Release, AcqRel, SeqCst };
+enum class AtomicStatus : uint8_t {
+    Completed, RetryableBusy, InProgress, InvalidArgument, Unsupported,
+    StaleRequest, ProtocolError, Unavailable, Cancelled,
+};
+struct MonitorId {
+    uint32_t cpu = 0, context = 0;
+    uint64_t generation = 1;
+    bool operator<(const MonitorId &o) const {
+        if(cpu!=o.cpu) return cpu<o.cpu;
+        if(context!=o.context) return context<o.context;
+        return generation<o.generation;
+    }
+    bool operator==(const MonitorId &o) const {
+        return cpu==o.cpu && context==o.context && generation==o.generation;
+    }
+};
+enum class ReservationReleaseReason : uint8_t {
+    OwnerCancel, Replace, ContextChange, Drain, Invalidate, Expiry, Write, Permission
+};
+struct UBAtomicReqBody {
+    uint8_t version = 2;
+    AtomicOp op = AtomicOp::CompareExchange;
+    uint8_t size = 8;
+    uint8_t offset = 0;
+    AtomicOrder order = AtomicOrder::Relaxed;
+    AtomicOrder failureOrder = AtomicOrder::Relaxed;
+    uint16_t options = 0;
+    uint64_t compare = 0;
+    uint64_t operand = 0;
+    uint64_t sessionId = 0;
+    uint64_t reservationId = 0;
+    uint64_t reservationEpoch = 0;
+    uint64_t retireThrough = 0;
+    MonitorId monitor;
+};
+struct UBAtomicRespBody {
+    uint8_t version = 2;
+    AtomicStatus status = AtomicStatus::Completed;
+    AtomicOp op = AtomicOp::CompareExchange;
+    uint8_t size = 8;
+    uint8_t success = 0;
+    uint8_t didWrite = 0;
+    uint8_t reserved[2]{};
+    uint64_t oldValue = 0;
+    uint64_t predecessorEpoch = 0;
+    uint64_t committedEpoch = 0;
+    uint64_t sessionId = 0;
+    uint64_t reservationId = 0;
+    uint64_t retryAfterTicks = 0;
+    uint64_t requestId = 0, turnGeneration = 0;
+};
+struct UBAtomicAckBody {
+    uint64_t sessionId = 0;
+    uint64_t retireThrough = 0;
+};
+struct UBReservationReleaseBody {
+    uint64_t sessionId = 0, llReqId = 0;
+    uint64_t token = 0, tokenEpoch = 0, turnGeneration = 0;
+    MonitorId monitor;
+    ReservationReleaseReason reason = ReservationReleaseReason::OwnerCancel;
+    uint8_t version = 2;
+    uint8_t reserved[6]{};
+};
+static_assert(sizeof(UBAtomicReqBody) == 72, "AtomicReq wire size");
+static_assert(sizeof(UBAtomicRespBody) == 72, "AtomicResp wire size");
+static_assert(sizeof(UBAtomicAckBody) == 16, "AtomicAck wire size");
+static_assert(offsetof(UBAtomicReqBody, compare) == 8, "AtomicReq layout");
+static_assert(offsetof(UBAtomicReqBody, retireThrough) == 48, "AtomicReq layout");
+static_assert(offsetof(UBAtomicRespBody, oldValue) == 8, "AtomicResp layout");
+static_assert(std::is_trivially_copyable<UBAtomicReqBody>::value, "wire POD");
+
+struct UBOuterFenceReqBody {
+    cc::order::Fence fence{};
+    uint64_t retireThrough = 0, acceptedCount = 0;
+    uint8_t version = 1, terminalEvidence = 0;
+    uint8_t reserved[6]{};
+};
+struct UBOuterFenceRespBody {
+    cc::order::Fence fence{};
+    uint64_t completedCount = 0;
+    uint8_t version = 1, accepted = 0;
+    uint8_t reserved[6]{};
+};
+static_assert(sizeof(cc::order::Stamp) == 40, "order stamp wire size");
+static_assert(sizeof(cc::order::Fence) == 48, "fence descriptor wire size");
+static_assert(sizeof(UBOuterFenceReqBody) == 72, "fence request wire size");
+static_assert(sizeof(UBOuterFenceRespBody) == 64, "fence response wire size");
+
 union CoherenceMessageBody {
+    UBOuterFenceReqBody outerFenceReq;
+    UBOuterFenceRespBody outerFenceResp;
+    UBAtomicReqBody atomicReq;
+    UBAtomicRespBody atomicResp;
+    UBAtomicAckBody atomicAck;
+    UBReservationReleaseBody reservationRelease;
     UBReadReqBody readReq;
     UBReadRespBody readResp;
     UBRecallReqBody recallReq;
@@ -512,6 +651,14 @@ coherenceMsgTypeName(CoherenceMessageType t)
         case CoherenceMessageType::HAPresenceProbeReq:  return "HAPresenceProbeReq";
         case CoherenceMessageType::HAPresenceProbeResp: return "HAPresenceProbeResp";
         case CoherenceMessageType::NetworkExit:          return "NetworkExit";
+        case CoherenceMessageType::DrainBegin:           return "DrainBegin";
+        case CoherenceMessageType::AtomicReq: return "AtomicReq";
+        case CoherenceMessageType::AtomicResp: return "AtomicResp";
+        case CoherenceMessageType::AtomicAck: return "AtomicAck";
+        case CoherenceMessageType::ReservationReleaseReq: return "ReservationReleaseReq";
+        case CoherenceMessageType::ReservationReleaseResp: return "ReservationReleaseResp";
+        case CoherenceMessageType::OuterFenceReq: return "OuterFenceReq";
+        case CoherenceMessageType::OuterFenceResp: return "OuterFenceResp";
         default:                           return "Unknown";
     }
 }

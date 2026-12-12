@@ -469,6 +469,8 @@ CPU::activateThread(ThreadID tid)
 
         activeThreads.push_back(tid);
     }
+    bac.activateThread(tid);
+    fetch.activateThread(tid);
 }
 
 void
@@ -565,6 +567,8 @@ CPU::suspendContext(ThreadID tid)
     assert(!switchedOut());
 
     deactivateThread(tid);
+    bac.suspendThread(tid);
+    fetch.suspendThread(tid);
 
     // If this was the last thread then unschedule the tick event.
     if (activeThreads.size() == 0) {
@@ -655,11 +659,11 @@ CPU::removeThread(ThreadID tid)
     // clear all thread-specific states in each stage of the pipeline
     // since this thread is going to be completely removed from the CPU
     commit.clearStates(tid);
-    bac.clearStates(tid);
-    fetch.clearStates(tid);
+    bac.haltThread(tid);
+    fetch.haltThread(tid);
     decode.clearStates(tid);
     rename.clearStates(tid);
-    iew.clearStates(tid);
+    iew.haltThread(tid);
 
     // at this step, all instructions in the pipeline should be already
     // either committed successfully or squashed. All thread-specific
@@ -906,6 +910,37 @@ CPU::switchOut()
 
     if (checker)
         checker->switchOut();
+}
+
+void
+CPU::phase1HaltContext(ThreadID tid)
+{
+    auto *tc = threadContexts[tid];
+    if (!tc || tc->status() == gem5::ThreadContext::Halted)
+        return;
+    // Do not activate a parked spare just to let it run stale post-takeover
+    // code. Drop any unretired pipeline state for this single-thread context,
+    // then record the exiting thread; scheduleThreadExitEvent removes it
+    // through the normal pipeline cleanup path.
+    assert(numThreads == 1);
+    commit.haltThread(tid);
+    tc->halt();
+    if (isThreadExiting(tid))
+        scheduleThreadExitEvent(tid);
+}
+
+void
+CPU::phase1ContextMoved(ThreadID tid)
+{
+    panic_if(drainState() != DrainState::Drained,
+             "Phase1 frontend rebinding requires a drained CPU");
+    BaseCPU::phase1ContextMoved(tid);
+    // Physical ports stay put, but both frontend PCs belong to the moved
+    // architectural context. Never resume the spare's old op11 instruction.
+    bac.clearStates(tid);
+    fetch.clearStates(tid);
+    bac.suspendThread(tid);
+    fetch.suspendThread(tid);
 }
 
 void

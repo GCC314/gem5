@@ -1,8 +1,11 @@
 #include "sim/sync_wait.hh"
 
 #include <cerrno>
+#include <cstdlib>
+#include <string>
 
 #include "cpu/thread_context.hh"
+#include "sim/barrier_mask.hh"
 
 namespace gem5
 {
@@ -32,18 +35,29 @@ SyncWaitManager::barrierArrive(ThreadContext *tc, uint32_t mask,
     // Bit 31 explicitly identifies portable startup, not an actual plane.
     // Keep the tagged mask as the state/wire key so ordinary barriers cannot
     // consume a startup release (or vice versa).
+    const char *kind = std::getenv("M1_BARRIER_MASK_KIND");
+    if (kind && std::string(kind) != "node" && std::string(kind) != "plane")
+        return -EINVAL;
+    uint32_t wire = 0;
+    if (!activeThreads || !normalizeBarrierMask(mask, _numSockets ? _numSockets : 1,
+            kind && std::string(kind) == "node", wire))
+        return -EINVAL;
+    mask = wire;
     const uint32_t planeMask = mask & ~0x80000000u;
-    if (planeMask == 0)
-        return -EINVAL;
-
-    uint32_t max_valid = (1u << MAX_NODE_COUNT) - 1u;
-    if (planeMask & ~max_valid)
-        return -EINVAL;
+    uint32_t localBits = 0;
+    for (int s = 0; s < _numSockets; ++s) {
+        if (!_sockActive[s]) continue;
+        const int bit = _sockets[s].barrierBit;
+        if (bit < 0 || bit >= 31) return -EINVAL;
+        localBits |= 1u << bit;
+    }
+    if (localBits && !(localBits & planeMask)) return -EINVAL;
 
     auto &bs = _barriers[mask];
 
     if (bs.activeThreads == 0)
-        bs.activeThreads = __builtin_popcount(planeMask) * activeThreads;
+        bs.activeThreads = localBits ? activeThreads :
+            __builtin_popcount(planeMask) * activeThreads;
 
     // Local-node expected thread count for this barrier generation.
     // The workload supplies the authoritative per-node thread count via the
@@ -60,13 +74,8 @@ SyncWaitManager::barrierArrive(ThreadContext *tc, uint32_t mask,
     // Determine if cross-node: mask has bits that are NOT from any
     // registered socket (i.e., bits from other nodes' sockets).
     bool crossNode = false;
-    uint32_t localBits = 0;
-    for (int s = 0; s < _numSockets; s++) {
-        if (_sockActive[s])
-            localBits |= (1u << _sockets[s].barrierBit);
-    }
     if (localBits > 0)
-        crossNode = (planeMask & ~localBits) != 0;
+        crossNode = __builtin_popcount(planeMask) > 1;
     bs.crossNode = crossNode;
 
     for (uint32_t &seq : bs.earlyReleases) {
@@ -78,6 +87,10 @@ SyncWaitManager::barrierArrive(ThreadContext *tc, uint32_t mask,
     }
 
     bs.waiting.insert(tc);
+    if (std::getenv("EP_ORDER_TC") && std::string(std::getenv("EP_ORDER_TC")) == "254")
+        inform("[LIFECYCLE-BARRIER] event=arrive cpu=%d context=%d mask=%u generation=%u waiting=%lu expected=%u tick=%lu",
+               tc->cpuId(), tc->contextId(), mask, bs.generation,
+               bs.waiting.size(), bs.localExpected, curTick());
 
     if (bs.crossNode && _numSockets > 0) {
         // Per-node/per-socket barrier semantics (TC80/82/91/98 fix):
@@ -93,8 +106,10 @@ SyncWaitManager::barrierArrive(ThreadContext *tc, uint32_t mask,
         // socket thread and permanently desynchronizes dual-socket barriers.
         if (bs.remoteReleased) {
             if (bs.waiting.size() >= bs.localExpected) {
-                for (ThreadContext *t : bs.waiting)
+                for (ThreadContext *t : bs.waiting) {
+                    t->setBarrierWait(false);
                     t->activate();
+                }
                 bs.waiting.clear();
                 bs.activeThreads = 0;
                 bs.localExpected = 0;
@@ -103,6 +118,7 @@ SyncWaitManager::barrierArrive(ThreadContext *tc, uint32_t mask,
                 bs.crossNode = false;
                 bs.generation++;  // advance generation for next barrier
             } else {
+                tc->setBarrierWait(true);
                 tc->suspend();
             }
             return 0;
@@ -114,26 +130,33 @@ SyncWaitManager::barrierArrive(ThreadContext *tc, uint32_t mask,
             bs.reachedSent = true;
             uint32_t gen = bs.generation;  // tag with current generation
             for (int s = 0; s < _numSockets; s++) {
-                if (_sockActive[s] && _sockets[s].sendFn) {
+                if (_sockActive[s] && _sockets[s].sendFn &&
+                    (planeMask & (1u << _sockets[s].barrierBit))) {
                     _sockets[s].sendFn(mask,
                         static_cast<uint32_t>(_sockets[s].barrierBit), gen);
                 }
             }
         }
 
+        tc->setBarrierWait(true);
         tc->suspend();
         return 0;
     }
 
     // Legacy / local-only barrier.
     if (bs.waiting.size() >= bs.activeThreads) {
-        for (ThreadContext *t : bs.waiting)
+        for (ThreadContext *t : bs.waiting) {
+            t->setBarrierWait(false);
             t->activate();
+        }
         bs.waiting.clear();
         bs.activeThreads = 0;
+        bs.localExpected = 0;
+        ++bs.generation;
         return 0;
     }
 
+    tc->setBarrierWait(true);
     tc->suspend();
     return 0;
 }
@@ -144,6 +167,9 @@ SyncWaitManager::releaseBarrier(uint32_t mask, uint32_t seq)
     // A fast peer may finish the first barrier before this process reaches
     // sync_wait. Materialize state so that release is retained below.
     auto &bs = _barriers[mask];
+    if (std::getenv("EP_ORDER_TC") && std::string(std::getenv("EP_ORDER_TC")) == "254")
+        inform("[LIFECYCLE-BARRIER] event=release mask=%u seq=%u generation=%u waiting=%lu expected=%u tick=%lu",
+               mask, seq, bs.generation, bs.waiting.size(), bs.localExpected, curTick());
 
     // Distributed releases are emitted by the single UBIO leader only after
     // it has observed exactly one arrival from every participating plane.
@@ -158,8 +184,10 @@ SyncWaitManager::releaseBarrier(uint32_t mask, uint32_t seq)
         bs.remoteReleased = true;
         if (bs.localExpected > 0 &&
             bs.waiting.size() >= bs.localExpected) {
-            for (ThreadContext *t : bs.waiting)
+            for (ThreadContext *t : bs.waiting) {
+                t->setBarrierWait(false);
                 t->activate();
+            }
             bs.waiting.clear();
             bs.activeThreads = 0;
             bs.localExpected = 0;

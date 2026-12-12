@@ -357,6 +357,15 @@ MMU::translateSe(const RequestPtr &req, ThreadContext *tc, Mode mode,
     } else {
         req->setPaddr(pte->paddr + p->pTable->pageOffset(vaddr));
 
+        if (Request::outerOrderEnabled() && !is_fetch) {
+            const Addr offset = req->getPaddr() & ((1ULL << 40) - 1);
+            if (offset >= 0x10000000ULL && offset < 0x110000000ULL) {
+                const char *domain = std::getenv("EP_ORDER_DOMAIN");
+                req->setOuterShareability(domain &&
+                    std::strcmp(domain, "wide-ISH") == 0);
+            }
+        }
+
         if (pte->flags & EmulationPageTable::Uncacheable)
             req->setFlags(Request::UNCACHEABLE);
 

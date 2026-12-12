@@ -32,6 +32,7 @@
 #include "base/types.hh"
 #include "sim/eventq.hh"
 #include "sim/syscall_debug_macros.hh"
+#include "../../../apps/phase3/PersistentDevice.hh"
 
 namespace gem5
 {
@@ -42,6 +43,9 @@ void
 SyscallDesc::doSyscall(ThreadContext *tc)
 {
     DPRINTF_SYSCALL(Base, "Calling %s...\n", dumper(name(), tc));
+
+    if (phase3::intercept(this, tc, [this, tc]() { return executor(this, tc); }))
+        return;
 
     SyscallReturn retval = executor(this, tc);
 

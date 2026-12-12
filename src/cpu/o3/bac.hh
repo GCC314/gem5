@@ -152,6 +152,13 @@ class BAC
     /** Clear all thread-specific states*/
     void clearStates(ThreadID tid);
 
+    /** Terminal cleanup for a thread that will not be re-inserted. */
+    void haltThread(ThreadID tid);
+    /** Park a suspended thread so a lifecycle drain can complete. */
+    void suspendThread(ThreadID tid);
+    /** Resume stage state after a suspend/drain. */
+    void activateThread(ThreadID tid);
+
     /** Resume after a drain. */
     void drainResume();
 

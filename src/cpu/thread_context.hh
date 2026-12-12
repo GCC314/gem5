@@ -89,12 +89,18 @@ class ThreadContext : public PCEventScope
 {
   protected:
     bool useForClone = false;
+    /** Guest context is parked at a cross-node sync_wait barrier. Such a
+     * context is architecturally quiescent: a simulator drain must not wake it
+     * and let it execute guest work past the barrier. */
+    bool barrierWait = false;
 
   public:
 
     bool getUseForClone() { return useForClone; }
 
     void setUseForClone(bool new_val) { useForClone = new_val; }
+    void setBarrierWait(bool v) { barrierWait = v; }
+    bool atBarrierWait() const { return barrierWait; }
 
     enum Status
     {
@@ -160,6 +166,9 @@ class ThreadContext : public PCEventScope
 
     /// Set the status to Halted.
     virtual void halt() = 0;
+
+    /** Clear architecture/coherence monitors at a real context boundary. */
+    virtual void notifyContextLifecycle(const char *origin);
 
     /// Quiesce thread context
     void quiesce();

@@ -146,6 +146,23 @@ ROB::takeOverFrom()
 }
 
 void
+ROB::haltThread(ThreadID tid)
+{
+    threadEntries[tid] = 0;
+    instList[tid].clear();
+    squashIt[tid] = instList[tid].end();
+    squashedSeqNum[tid] = 0;
+    doneSquashing[tid] = true;
+
+    numInstsInROB = 0;
+    for (ThreadID t = 0; t < MaxThreads; ++t)
+        numInstsInROB += instList[t].size();
+
+    updateHead();
+    updateTail();
+}
+
+void
 ROB::resetEntries()
 {
     if (robPolicy != SMTQueuePolicy::Dynamic || numThreads > 1) {

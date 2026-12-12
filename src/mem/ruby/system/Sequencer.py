@@ -41,6 +41,7 @@ from m5.objects.ClockedObject import ClockedObject
 from m5.objects.RubyCache import RubyCache
 from m5.objects.RubySystem import RubySystem
 from m5.objects.System import System
+from m5.SimObject import PyBindMethod
 from m5.params import *
 from m5.proxy import *
 
@@ -90,6 +91,7 @@ class RubySequencer(RubyPort):
     type = "RubySequencer"
     cxx_class = "gem5::ruby::Sequencer"
     cxx_header = "mem/ruby/system/Sequencer.hh"
+    cxx_exports = [PyBindMethod("setOuterOrderCpu"), PyBindMethod("exitResponsibilities")]
 
     dcache = Param.RubyCache("")
 

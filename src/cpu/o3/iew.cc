@@ -316,6 +316,20 @@ IEW::clearStates(ThreadID tid)
 }
 
 void
+IEW::haltThread(ThreadID tid)
+{
+    // A halted thread is never inserted again. The queues/FUs must still be
+    // empty; dispatchStatus has to be Running because IEW::isDrained() uses it
+    // as the per-thread terminal condition.
+    clearStates(tid);
+    assert(instQueue.getCount(tid) == 0);
+    assert(ldstQueue.getCount(tid) == 0);
+    assert(insts[tid].empty());
+    assert(skidBuffer[tid].empty());
+    dispatchStatus[tid] = Running;
+}
+
+void
 IEW::setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr)
 {
     timeBuffer = tb_ptr;

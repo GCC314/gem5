@@ -139,13 +139,18 @@ structure (Sequencer, external = "yes") {
                      Cycles, Cycles, Cycles);
   void writeUniqueCallback(Addr, DataBlock);
   bool needsHAPermission(Addr);
+  bool haDirectStoreMissEnabled();
+  bool isStoreConditional(Addr);
+  bool haStoreConditionalCommitReady(Addr);
+  void completeHAStoreConditionalMiss(Addr, DataBlock);
   int requestHAReadPermission(Addr, DataBlock, bool);
-  int requestHAStorePermission(Addr, DataBlock);
+  int requestHAStorePermission(Addr, DataBlock, bool);
   void completeHAStore(Addr, DataBlock, bool);
   bool haStoreGrantUseLocal(Addr);
   void notifyEndpointPublication(Addr);
 
   void atomicCallback(Addr, DataBlock);
+  bool usesOuterAtomic(Addr);
   void atomicCallback(Addr, DataBlock, bool);
   void atomicCallback(Addr, DataBlock, bool, MachineType);
   void atomicCallback(Addr, DataBlock, bool, MachineType,
@@ -160,11 +165,14 @@ structure (Sequencer, external = "yes") {
   // ll/sc support
   void writeCallbackScFail(Addr, DataBlock);
   bool llscCheckMonitor(Addr);
+  void llscSyncCacheMonitor(Addr);
   void llscClearLocalMonitor();
+  void seInvalidateReservation(Addr);
 
   void evictionCallback(Addr);
 
   void invL1Callback();
+  void notifyOuterAccessPublished(uint64_t, uint32_t, uint32_t, uint64_t);
 
   void recordRequestType(SequencerRequestType);
   bool checkResourceAvailable(CacheResourceType, Addr);
@@ -176,6 +184,13 @@ structure (HTMSequencer, interface="Sequencer", external = "yes") {
 }
 
 structure(RubyRequest, desc="...", interface="Message", external="yes") {
+  AtomicDescriptor atomicDescriptor, desc="Value-only ISA atomic descriptor";
+  uint64_t outer_order_seq, desc="PE stream sequence, including cache hits";
+  uint32_t outer_order_cpu, desc="Origin PE";
+  uint32_t outer_order_context, desc="Origin context";
+  uint64_t outer_order_generation, desc="Context lifecycle generation";
+  bool outer_order_acquire, desc="RCsc acquire";
+  bool outer_order_release, desc="Release access";
   Addr LineAddress,       desc="Line address for this request";
   Addr PhysicalAddress,   desc="Physical address for this request";
   RubyRequestType Type,      desc="Type of request (LD, ST, etc)";

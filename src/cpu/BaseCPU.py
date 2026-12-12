@@ -72,6 +72,15 @@ class BaseCPU(ClockedObject):
         PyBindMethod("getCurrentInstCount"),
         PyBindMethod("scheduleSimpointsInstStop"),
         PyBindMethod("scheduleInstStopAnyThread"),
+        PyBindMethod("phase1SuspendContext", args=[("thread", 0)]),
+        PyBindMethod("phase1ActivateContext", args=[("thread", 0)]),
+        PyBindMethod("phase1ReleasePendingLl", args=[("thread", 0)]),
+        PyBindMethod("phase1DrainClosed", args=[("thread", 0)]),
+        PyBindMethod("phase1DrainArrive", args=["mask", "seq"]),
+        PyBindMethod("phase1HaltContext", args=[("thread", 0)]),
+        PyBindMethod("phase1ContextSuspended", args=[("thread", 0)]),
+        PyBindMethod("phase1MigrateContext",
+                     args=["target_socket", "round", ("thread", 0)]),
     ]
 
     @classmethod

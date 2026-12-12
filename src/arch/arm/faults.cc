@@ -557,7 +557,7 @@ ArmFault::invoke32(ThreadContext *tc, const StaticInstPtr &inst)
     tc->setMiscReg(MISCREG_SEV_MAILBOX, 1);
 
     // Clear the exclusive monitor
-    tc->setMiscReg(MISCREG_LOCKFLAG, 0);
+    tc->getIsaPtr()->globalClearExclusive();
 
     if (cpsr.mode == MODE_HYP) {
         tc->setMiscReg(MISCREG_ELR_HYP, cur_pc +

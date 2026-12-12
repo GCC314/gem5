@@ -194,15 +194,30 @@ let {{
     decoder_output += ImmOp64Constructor.subst(isbIop)
     exec_output += BasicExecute.subst(isbIop)
 
-    dsbLocalIop = ArmInstObjParams("dsb", "Dsb64Local", "DsbOp64", "",
+    localFenceCode = '''
+        if (Request::outerOrderEnabled()) {
+            fault = xc->initiateOuterFence(true, imm);
+        }
+    '''
+    dsbLocalIop = ArmInstObjParams("dsb", "Dsb64Local", "DsbOp64",
+                                   { "code" : "", "dvm_code" : localFenceCode },
                                    ['IsReadBarrier', 'IsWriteBarrier',
-                                   'IsSerializeAfter'])
-    header_output += ImmOp64Declare.subst(dsbLocalIop)
-    decoder_output += ImmOp64Constructor.subst(dsbLocalIop)
+                                    'IsSerializeAfter'])
+    header_output += DvmDeclare.subst(dsbLocalIop)
+    decoder_output += DvmConstructor.subst(dsbLocalIop)
     exec_output += BasicExecute.subst(dsbLocalIop)
+    exec_output += DvmInitiateAcc.subst(dsbLocalIop)
+    exec_output += DvmCompleteAcc.subst(dsbLocalIop)
 
     dvmCode = '''
-        if (dvmEnabled) {
+        if (Request::outerOrderEnabled()) {
+            Request::Flags extra = 0;
+            if (dvmEnabled && PendingDvm) {
+                extra = Request::TLBI_SYNC;
+            }
+            fault = xc->initiateOuterFence(true, imm, extra);
+            PendingDvm = false;
+        } else if (dvmEnabled) {
             Request::Flags memAccessFlags =
                 Request::STRICT_ORDER|Request::TLBI_SYNC;
 
@@ -225,14 +240,22 @@ let {{
     exec_output += DvmInitiateAcc.subst(dsbShareableIop)
     exec_output += DvmCompleteAcc.subst(dsbShareableIop)
 
-    dmbIop = ArmInstObjParams("dmb", "Dmb64", "ArmStaticInst", "",
+    dmbCode = '''
+        if (Request::outerOrderEnabled()) {
+            fault = xc->initiateOuterFence(false, imm);
+        }
+    '''
+    dmbIop = ArmInstObjParams("dmb", "Dmb64", "DsbOp64",
+                              { "code" : "", "dvm_code" : dmbCode },
                               ['IsReadBarrier', 'IsWriteBarrier'])
-    header_output += BasicDeclare.subst(dmbIop)
-    decoder_output += BasicConstructor64.subst(dmbIop)
+    header_output += DvmDeclare.subst(dmbIop)
+    decoder_output += DvmConstructor.subst(dmbIop)
     exec_output += BasicExecute.subst(dmbIop)
+    exec_output += DvmInitiateAcc.subst(dmbIop)
+    exec_output += DvmCompleteAcc.subst(dmbIop)
 
     clrexIop = ArmInstObjParams("clrex", "Clrex64", "ArmStaticInst",
-                                "LLSCLock = 0;")
+                                "xc->tcBase()->getIsaPtr()->globalClearExclusive(xc); LLSCLock = 0;")
     header_output += BasicDeclare.subst(clrexIop)
     decoder_output += BasicConstructor64.subst(clrexIop)
     exec_output += BasicExecute.subst(clrexIop)

@@ -2,17 +2,22 @@
 #define __MEM_RUBY_PROTOCOL_CHI_EP_EPBACKEND_HH__
 
 #include <cstdint>
+#include <deque>
 #include <array>
 #include <map>
 #include <set>
 #include <string>
 #include <tuple>
 #include <vector>
+#include <zlib.h>
+#include "base/cprintf.hh"
 
 namespace gem5 { namespace ruby { class EPRNFController; } }
 #include "mem/ruby/common/DataBlock.hh"
 #include "mem/ruby/protocol/chi/ep/CoherenceMessage.hh"
 #include "mem/ruby/protocol/chi/ep/NodeAddressMap.hh"
+#include "mem/ruby/protocol/chi/ep/OuterOrderTracker.hh"
+#include "protocol/TestOnlyOrderDelivery.hh"
 #include "params/EPBackend.hh"
 #include "sim/sim_object.hh"
 
@@ -28,6 +33,7 @@ class UBAdapter;
 class RubySystem;
 class MetaRNFController;
 class CacheMemory;
+class Sequencer;
 struct UBMsg;       // v4-dual-socket: forward decl for handleQueryLineMetaResp
 
 // ---- M5 Outer Protocol Types ----
@@ -324,6 +330,52 @@ class EPBackend : public SimObject
     void wakeup();
 
     int nodeId() const { return _nodeId; }
+    bool outerOrderEnabled() const { return _outerOrderEnabled; }
+    bool outerOrderCanAccept(const cc::order::Access&) const;
+    uint64_t registerOuterAccess(cc::order::Access);
+    void completeOuterAccess(const cc::order::Stream&, uint64_t seq,
+                             uint64_t localPa);
+    void notifyOuterAccessPublished(const cc::order::Stream&, uint64_t seq);
+    void refineOuterAtomic(const cc::order::Stream&, uint64_t seq, bool didWrite,
+                            bool acquire, bool release);
+    void cancelOuterAccess(const cc::order::Stream&, uint64_t seq,
+                           bool pendingPublication = false);
+    bool submitOuterFence(cc::order::Fence, std::function<void()>);
+    bool outerOrderDrained(const cc::order::Stream&) const;
+    size_t pendingReservationReleases() const;
+    bool bindOuterChild(const cc::order::Stamp&, const cc::order::Child&);
+    void finishOuterChild(const cc::order::Child&);
+    cc::order::Stamp outerChildStamp(const cc::order::Child&) const;
+    void serviceOuterOrder();
+    void printOuterOrderState(bool final = false) const;
+    size_t exitResponsibilities() const;
+    uint64_t nextOrderEvent() { return ++_orderEventSeq; }
+    static int markOuterMeasurement(int context, int cpu, uint64_t round, uint64_t stage);
+    static int armOuterOrderInjection(int context, int cpu, uint64_t round,
+                                  uint64_t argument);
+    static int armTestOnlyOrderDelivery(int context, int cpu, uint64_t round,
+                                       uint64_t observer);
+    static bool testOnlyOrderDeliveryArmed(int context, int cpu);
+    bool testOnlyAsyncClear(const cc::order::Child&) const;
+    void finishTestOnlyAsyncClear(const CoherenceMessage &registeredRequest);
+    void receiveOuterStoreData(const cc::order::Stream&, uint64_t seq,
+                               uint64_t address, std::vector<uint8_t> payload,
+                               std::function<void(const std::vector<uint8_t>&)> deliver);
+    bool testOnlyQueueAck(const cc::order::Stamp&, uint64_t line) const;
+    void noteTestOnlyQueueAck(const char *phase, const CoherenceMessage&,
+                             const cc::order::Stamp &parent, uint64_t delay = 0);
+    std::set<std::pair<cc::order::Stream, uint64_t>> _queueAckPublications;
+    Tick outerStoreDataReady(const cc::order::Stamp&, uint64_t commitId);
+    void traceArchitectureStore(const char *phase, const cc::order::Stream&,
+                                uint64_t seq, uint64_t address, uint64_t value,
+                                uint64_t previous = 0, uint64_t guard = 0);
+    std::string outerQueueStage() const;
+    void traceOuterQueue(const char *phase, const cc::order::Stamp&,
+                          uint64_t id, uint64_t line, int socket,
+                          uint64_t value = 0);
+    void noteStoreQueueBackpressure(uint64_t line, int socket);
+    size_t outerPendingRequests() const { return _outerOrder.pending(); }
+    size_t outerStoreQueueDepth() const { return _storeQueueDepth + _archStoreDepth; }
 
     // SimObject-param getters (replaces env-var reads)
     bool silentUpgradeEnabled() const { return params().silent_upgrade; }
@@ -347,13 +399,15 @@ class EPBackend : public SimObject
 
     // v4-dual-socket: overload with ingressSocket from EP-SNF sideband.
     int handleRemoteMiss(uint64_t line_pa, int neededPerm, bool writeIntent,
-                         int ingressSocket, int& outHomeNode);
+                          int ingressSocket, int& outHomeNode,
+                          const cc::order::Stamp &order = {});
 
     // ReadNoSnp from HN-F proves the local cache hierarchy has missed, so any
     // older R_S/R_E/R_M bookkeeping cannot suppress the required outer fetch.
     int handleRemoteDemandMiss(uint64_t line_pa, int neededPerm,
                                bool writeIntent, int ingressSocket,
-                               int& outHomeNode);
+                               int& outHomeNode,
+                               const cc::order::Stamp &order = {});
 
     /**
      * Complete the HA permission install handshake for an EP-SNF fill.
@@ -403,7 +457,8 @@ class EPBackend : public SimObject
                                      bool *outRejected = nullptr,
                                      bool *outNotSharer = nullptr,
                                      bool *outDeferred = nullptr,
-                                     bool forceResend = false);
+                                      bool forceResend = false,
+                                      const cc::order::Stamp &order = {});
 
     /**
      * Send OuterUpgradeDone after local upgrade completes.
@@ -569,6 +624,17 @@ class EPBackend : public SimObject
                                 uint64_t epochVal, int requesterNode,
                                 int sourceSocket = 0,
                                  uint64_t *ioWritebackReqId = nullptr);
+
+    // Register at CHI request acceptance, before data can arrive out of order.
+    // Both UBCC StoreCommit and HA Write retain this slot until completion.
+    bool enqueueStoreCommit(uint64_t homePa, int homeNode, int homeSocket,
+                            int sourceSocket, uint64_t commitId);
+    bool canEnqueueStoreCommit(uint64_t homePa, int homeNode,
+                               int homeSocket) const;
+    bool storeCommitIsHead(uint64_t homePa, int homeNode, int homeSocket,
+                           int sourceSocket, uint64_t commitId) const;
+    void completeStoreCommit(uint64_t homePa, int homeNode, int homeSocket,
+                             int sourceSocket, uint64_t commitId);
 
     int commitStore(uint64_t homePa, int requesterNode,
                     uint64_t permissionEpoch, uint64_t commitId,
@@ -830,7 +896,8 @@ class EPBackend : public SimObject
                              const uint8_t *writeData,
                             int dstNode, int dstSocket, uint64_t &ioReqId,
                             UBHAPermissionRespBody &outResp,
-                             int sourceSocket = 0);
+                              int sourceSocket = 0, bool fullLineValid = false,
+                              const cc::order::Stamp &order = {});
     // Convert a requester-local DSM line into the home-plane address and
     // capture the latest requester epoch used by the permission transaction.
     bool resolveHAStoreTarget(uint64_t localLinePa, int sourceSocket,
@@ -844,8 +911,22 @@ class EPBackend : public SimObject
                          uint64_t permissionEpoch, int homeNode,
                             uint64_t reqId, int sourceSocket);
     void observeHAHomeFinal(Addr localLinePa, int homeSocket, bool present);
+    bool haBaseReadPending(Addr localLinePa) const;
+    bool prepareHAWritePublication(Addr localLinePa, CacheMemory *writer);
     void registerHADataCache(int sourceSocket, CacheMemory *cache);
-    void invalidateHADataCaches(uint64_t localLinePa);
+    /** Two-phase drain: report a completed local drain for one socket plane. */
+    bool sendDrainArrive(uint32_t mask, uint32_t seq, int sourceSocket);
+    bool submitOuterAtomic(uint64_t localPa, int sourceSocket, UBAtomicReqBody desc,
+                           std::function<void(const UBAtomicRespBody&)> completion,
+                           const cc::order::Stamp &order = {});
+    void registerAtomicSequencer(Sequencer *seq);
+    void releaseOuterReservation(uint64_t localPa,int sourceSocket,
+        UBReservationReleaseBody release, std::function<void()> completion = {});
+    void revokeOuterReservation(const CoherenceMessage &message);
+    void invalidateHADataCaches(uint64_t localLinePa, std::function<void()> completion = {});
+    bool haInvalidationPending(uint64_t localLinePa) const {
+        return _haInvalidationPending.count(localLinePa);
+    }
     bool hasHADataCacheLine(int sourceSocket, uint64_t localLinePa) const;
     bool readHADataCacheLine(int sourceSocket, uint64_t localLinePa,
                              DataBlock &data) const;
@@ -871,11 +952,133 @@ class EPBackend : public SimObject
     static EPBackend* getBackendInstance(int node_id);
 
   private:
+    bool _outerOrderEnabled = false;
+    bool _wideIsh = false;
+    uint64_t _orderSession = 1;
+    OuterOrderTracker _outerOrder;
+    std::map<cc::order::Child, cc::order::Stamp> _orderChildren;
+    using OrderHome = std::pair<int, int>;
+    struct OrderRetirement {
+        uint64_t pending = 0, completed = 0, fence = 0;
+        bool inflight = false;
+    };
+    // (pending housekeeping cut, confirmed cut); one recovery transaction per
+    // stream/Home, independent of architectural fences and demand capacity.
+    std::map<std::pair<cc::order::Stream, OrderHome>, OrderRetirement> _orderRetirements;
+    struct PendingOrderFence {
+        cc::order::Fence fence;
+        std::function<void()> completion;
+        std::map<std::pair<int, int>, bool> targets;
+        std::string accesses, targetList;
+        std::string elidedList, stage = "setup", measurement = "setup";
+        uint64_t round = 0, peerStart = 0, unrelatedPending = 0, injectionEpoch = 0;
+        bool snapshot = false;
+    };
+    std::map<std::pair<cc::order::Stream, uint64_t>, PendingOrderFence> _orderFences;
+    bool _servicingOuterOrder = false;
+    cc::order::Access normalizeOuterAccess(cc::order::Access) const;
+    size_t _storeQueueCapacity = 64, _storeQueueTotalCapacity = 4096;
+    size_t _storeQueueDepth = 0, _storeQueueHighWater = 0;
+    using ArchStoreLine = std::tuple<int, int, uint64_t>;
+    using ArchStoreId = std::pair<cc::order::Stream, uint64_t>;
+    std::set<ArchStoreId> _observedAccesses;
+    std::map<ArchStoreLine, std::deque<ArchStoreId>> _archStoreQueues;
+    std::map<ArchStoreId, ArchStoreLine> _archStoreLines;
+    std::map<ArchStoreId, uint64_t> _archStoreCommitIds;
+    uint64_t _nextArchStoreCommitId = 1;
+    std::set<ArchStoreId> _delayedLocalPublications;
+    uint64_t _queueDataReordered = 0, _queueAckLost = 0, _queueAckDuplicated = 0;
+    uint64_t _queueLateClearTicks = 0;
+    cc::order::Stamp _heldStoreData{};
+    uint64_t _heldStoreAddress = 0, _heldStoreEpoch = 0;
+    struct StoreDataArrival {
+        std::vector<uint8_t> payload;
+        std::function<void(const std::vector<uint8_t>&)> deliver;
+    };
+    std::map<ArchStoreId, StoreDataArrival> _storeDataArrivals;
+    StoreDataArrival _heldStoreDelivery;
+    uint64_t _queueIndependentProgress = 0;
+    void printOuterQueueSummary() const;
+    size_t _archStoreDepth = 0, _archStoreHighWater = 0;
+    bool outerArchStoreCanAccept(const cc::order::Access&) const;
+    void retireArchStores();
+    mutable uint64_t _storeQueueRejected = 0;
+    mutable bool _queueCapacityRejected = false;
+    mutable std::set<std::tuple<cc::order::Stream, uint64_t, uint64_t>> _archRejected;
+    uint64_t _storeQueueRetried = 0;
+    uint64_t _orderInjectionRound = 0, _orderInjectionArgument = 0;
+    cc::order::Stream _injectionStream{};
+    uint64_t _injectionEpoch = 0;
+    std::set<OrderHome> _injectionHomes;
+    bool _injectionActive = false, _injectionFailed = false;
+    std::set<ArchStoreId> _injectedLocal;
+    // TEST-ONLY, allocated only with EP_SE_PRIMITIVES=1 and armed by op=8.
+    cc::testonly::Delivery *_testDelivery = nullptr;
+    std::map<ArchStoreId, uint64_t> _testPublicationStart;
+    bool testDeliveryHold(const cc::order::Stream&, uint64_t seq);
+    cc::order::Stamp injectionStamp(cc::order::Stamp) const;
+    bool injectionAccess(const cc::order::Access&) const;
+    uint64_t _orderInjectedPublicationSeq = 0;
+    unsigned _orderDataDelaysRemaining = 0, _orderPublicationDelaysRemaining = 0;
+    uint64_t _orderEventSeq = 0;
+    bool _storeCoverageSameValue = false;
+    bool _storeCoverageDirtyOwner = false;
+    bool _storeCoverageNeighborGuard = false;
+    gzFile _orderEvidence = nullptr;
+    uint64_t _orderEvidenceBytes = 0;
+    uint64_t _orderEvidenceFrame = 0;
+    bool _orderEvidenceFlushPending = false;
+    std::map<cc::order::Stream, uint64_t> _evidenceStreams;
+    std::map<cc::order::Stream, std::string> _evidencePrelude;
+    std::set<cc::order::Stream> _evidenceActive;
+    uint64_t _nextEvidenceStream = 1;
+    bool evidenceWindow(const cc::order::Stream&) const;
+    bool evidenceCandidate(const cc::order::Stream&) const;
+    void writeOrderEvidence(const std::string &record);
+    template<class... Args>
+    void orderEvidence(const cc::order::Stream &s, uint64_t seq,
+                       const char *format, const Args &...args)
+    {
+        auto i = _evidenceStreams.find(s);
+        if (i == _evidenceStreams.end()) return;
+        const auto record = csprintf(format, args...) + csprintf(
+            " sid=%d:%lu context=%u generation=%lu seq=%lu orderSeq=%lu "
+            "round=%lu stage=%s eventSeq=%lu tick=%lu\n",
+            _nodeId, i->second, s.context, s.generation, seq, seq,
+            _orderInjectionRound, outerOrderStage(), ++_orderEventSeq, curTick());
+        if (!_evidenceActive.count(s) && evidenceWindow(s)) {
+            _evidenceActive.insert(s);
+            writeOrderEvidence(_evidencePrelude[s]);
+            _evidencePrelude.erase(s);
+        }
+        if (_evidenceActive.count(s)) writeOrderEvidence(record);
+        else _evidencePrelude[s] += record;
+    }
+    struct Measurement { uint64_t round = 0, stage = 0, peerStart = 0; };
+    std::map<uint32_t, Measurement> _orderMeasurements;
+    // Diagnostic-only in production. Explicit TEST-ONLY op=8 may wait for one
+    // designated real completion; never used by production fenceReady/admission.
+    uint64_t *_orderObservations = nullptr;
+    void initOrderObservations();
+    std::pair<uint64_t, uint64_t> observeOtherPEs(uint32_t cpu) const;
+    const char *outerOrderStage() const;
+    std::string outerChildId(const cc::order::Child&) const;
+    const char *outerChildKind(cc::order::ChildKind) const;
+    void traceOuterAccess(const cc::order::Stream&, uint64_t seq);
+    using StoreLineKey = std::tuple<int, int, uint64_t>;
+    using StoreIdentity = std::pair<int, uint64_t>;
+    std::map<StoreLineKey, std::deque<StoreIdentity>> _storeCommitQueues;
+
     const int _nodeId;
     NodeAddressMap _addrMap;
     uint64_t _epRnfSnoopCount = 0;
     MetaRNFController *_metaRnf = nullptr;
     std::vector<UBAdapter*> _ubAdapters;  // v4-dual-socket: per-socket adapters
+    std::vector<Sequencer*> _atomicSequencers;
+    struct LLSCControlDebug { Tick begin=0; bool hadCopy=false; Addr localPa=0; int socket=0; };
+    std::map<std::tuple<std::string,uint64_t,uint64_t>,LLSCControlDebug> _llscControls;
+    void traceLLSCControl(const char *kind, uint64_t reqId, Addr homePa,
+        Addr localPa, int socket, bool hadCopy, bool done=false);
     std::vector<EPSNFController*> _epSnfs; // v4-dual-socket: per-socket EP-SNF
     int _numSockets = 1;                   // v4-dual-socket
     EPRNFController *_epRnfCtrl = nullptr;
@@ -934,6 +1137,7 @@ class EPBackend : public SimObject
     // directory capacity. No data or stale per-L1 absence inference here.
     std::set<Addr> _haNodeResident;
     std::vector<std::vector<CacheMemory *>> _haDataCachesBySocket;
+    std::set<uint64_t> _haInvalidationPending;
     uint64_t _epochCounter = 0;
 
     // ---- M5: Sideband Inspection ----
@@ -1003,6 +1207,8 @@ class EPBackend : public SimObject
         Tick outerStartTick;
         bool clearQueued;
         bool clearSendLogged;
+        bool testOnlyAsync = false;
+        cc::order::Stamp asyncOrder{};
 
         PendingGrantTxn() : valid(false), linePa(0), localLinePa(0), homeNode(-1),
                             baseEpoch(0), reqId(0), sourceAdapter(0),
@@ -1018,6 +1224,7 @@ class EPBackend : public SimObject
     std::map<uint64_t, PendingGrantTxn> _pendingGrantTxns;
 
     struct PendingReadTxn {
+        cc::order::Stamp order{};
         uint64_t homePa = 0;
         uint64_t localLinePa = 0;
         int homeNode = -1;

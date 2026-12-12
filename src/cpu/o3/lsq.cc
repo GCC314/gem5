@@ -715,6 +715,12 @@ LSQ::hasStoresToWB(ThreadID tid)
     return thread.at(tid).hasStoresToWB();
 }
 
+bool
+LSQ::hasUnsentStoresToWB(ThreadID tid)
+{
+    return thread.at(tid).hasUnsentStoresToWB();
+}
+
 int
 LSQ::numStoresToWB(ThreadID tid)
 {
@@ -777,12 +783,13 @@ LSQ::pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
 
     const bool htm_cmd = isLoad && (flags & Request::HTM_CMD);
     const bool tlbi_cmd = isLoad && (flags & Request::TLBI_CMD);
+    const bool outer_fence = isLoad && (flags & Request::OUTER_FENCE);
 
     if (inst->translationStarted()) {
         request = inst->savedRequest;
         assert(request);
     } else {
-        if (htm_cmd || tlbi_cmd) {
+        if (htm_cmd || tlbi_cmd || outer_fence) {
             assert(addr == 0x0lu);
             assert(size == 8);
             request = new UnsquashableDirectRequest(&thread[tid], inst, flags);

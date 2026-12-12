@@ -61,6 +61,23 @@ namespace ruby
 class RubyRequest : public Message
 {
   public:
+    AtomicDescriptor m_atomicDescriptor;
+    uint64_t m_outer_order_seq = 0;
+    uint32_t m_outer_order_cpu = 0, m_outer_order_context = 0;
+    uint64_t m_outer_order_generation = 0;
+    bool m_outer_order_acquire = false, m_outer_order_release = false;
+
+    void copyOuterOrder()
+    {
+        if (!m_pkt) return;
+        const auto &r = *m_pkt->req;
+        m_outer_order_seq = r.getOuterOrderSeq();
+        m_outer_order_cpu = r.getOuterOrderCpu();
+        m_outer_order_context = r.getOuterOrderContext();
+        m_outer_order_generation = r.getOuterOrderGeneration();
+        m_outer_order_acquire = r.isAcquire();
+        m_outer_order_release = r.isRelease();
+    }
     Addr m_PhysicalAddress;
     Addr m_LineAddress;
     RubyRequestType m_Type;
@@ -111,6 +128,8 @@ class RubyRequest : public Message
         int block_size_bits = floorLog2(block_size);
         m_LineAddress = makeLineAddress(m_PhysicalAddress, block_size_bits);
         if (_pkt) {
+            m_atomicDescriptor=m_pkt->req->getAtomicDescriptor();
+            copyOuterOrder();
             m_isGLCSet = m_pkt->req->isGLCSet();
             m_isSLCSet = m_pkt->req->isSLCSet();
         } else {
@@ -141,6 +160,7 @@ class RubyRequest : public Message
           m_isSecure(m_pkt->req->isSecure())
     {
         assert(m_pkt->req->isMemMgmt());
+        copyOuterOrder();
         if (_pkt) {
             m_isGLCSet = m_pkt->req->isGLCSet();
             m_isSLCSet = m_pkt->req->isSLCSet();
@@ -176,6 +196,7 @@ class RubyRequest : public Message
           m_tlbiTransactionUid(0),
           m_isSecure(m_pkt->req->isSecure())
     {
+        copyOuterOrder();
         int block_size_bits = floorLog2(block_size);
         m_LineAddress = makeLineAddress(m_PhysicalAddress, block_size_bits);
         if (_pkt) {
@@ -214,6 +235,7 @@ class RubyRequest : public Message
           m_tlbiTransactionUid(0),
           m_isSecure(m_pkt->req->isSecure())
     {
+        copyOuterOrder();
         int block_size_bits = floorLog2(block_size);
         m_LineAddress = makeLineAddress(m_PhysicalAddress, block_size_bits);
         if (_pkt) {

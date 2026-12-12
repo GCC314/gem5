@@ -266,7 +266,7 @@ namespace Aarch64
                 GEM5_UNREACHABLE;
             }
           case 0x5:
-            return new Dmb64(machInst);
+            return new Dmb64(machInst, crm);
           case 0x6:
             return new Isb64(machInst, crm);
           default:

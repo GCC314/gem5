@@ -42,6 +42,7 @@
 #include "cpu/o3/commit.hh"
 
 #include <algorithm>
+#include <cstdlib>
 #include <set>
 #include <string>
 
@@ -65,6 +66,10 @@
 #include "params/BaseO3CPU.hh"
 #include "sim/faults.hh"
 #include "sim/full_system.hh"
+#include "config/ruby_protocol_chi.hh"
+#if RUBY_PROTOCOL_CHI
+#include "mem/ruby/protocol/chi/ep/EPBackend.hh"
+#endif
 
 namespace gem5
 {
@@ -324,6 +329,16 @@ Commit::clearStates(ThreadID tid)
     }
 }
 
+void
+Commit::haltThread(ThreadID tid)
+{
+    clearStates(tid);
+    // A parked lifecycle context is terminated without draining its ROB.
+    // Drop only this thread's unretired entries so the normal remove path's
+    // empty-ROB invariant holds.
+    rob->haltThread(tid);
+}
+
 void Commit::drain() { drainPending = true; }
 
 void
@@ -538,6 +553,14 @@ void
 Commit::squashFromTrap(ThreadID tid)
 {
     squashAll(tid);
+
+    // A control SVC has already established the post-SVC architectural PC.
+    // During drain that is the safe boundary: do not refetch/execute the old
+    // SC merely to find another boundary after the ThreadContext resumes.
+    if (drainPending) {
+        cpu->commitDrained(tid);
+        drainImminent = true;
+    }
 
     DPRINTF(Commit, "Squashing from trap, restarting at PC %s\n", *pc[tid]);
 
@@ -985,6 +1008,16 @@ Commit::commitInsts()
 
             if (commit_success) {
                 ++num_committed;
+                static const char *trace_cpu =
+                    std::getenv("EP_LIFECYCLE_TRACE_CPU");
+                if (trace_cpu &&
+                    std::strtol(trace_cpu, nullptr, 0) == (long)cpu->cpuId()) {
+                    inform("[DEBUG-LIFECYCLE-COMMIT] cpu=%d context=%d pc=%#lx "
+                           "inst=%s tick=%lu", cpu->cpuId(),
+                           head_inst->contextId(),
+                           head_inst->pcState().instAddr(),
+                           head_inst->staticInst->getName(), curTick());
+                }
                 cpu->commitStats[tid]
                     ->committedInstType[head_inst->opClass()]++;
                 stats.committedInstType[tid][head_inst->opClass()]++;
@@ -1023,6 +1056,7 @@ Commit::commitInsts()
 
                 // Updates misc. registers.
                 head_inst->updateMiscRegs();
+                head_inst->retireOuterFence();
 
                 // Check instruction execution if it successfully commits and
                 // is not carrying a fault.
@@ -1130,7 +1164,18 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
                 "at the head of the ROB, PC %s.\n",
                 tid, head_inst->seqNum, head_inst->pcState());
 
-        if (inst_num > 0 || iewStage->hasStoresToWB(tid)) {
+        bool testOnlyDeliveryFence = false;
+#if RUBY_PROTOCOL_CHI
+        // TEST-ONLY primitive: correctness tests only; MUST NOT be used by
+        // production application workloads. Open the real barrier after all
+        // prior stores are admitted, while their real ACKs remain held. No
+        // store/fence completion is fabricated; EP still waits for every child.
+        const auto &instName = head_inst->staticInst->getName();
+        testOnlyDeliveryFence = (instName == "dmb" || instName == "dsb") &&
+            ruby::EPBackend::testOnlyOrderDeliveryArmed(head_inst->contextId(), cpu->cpuId()) &&
+            !iewStage->hasUnsentStoresToWB(tid);
+#endif
+        if (inst_num > 0 || (iewStage->hasStoresToWB(tid) && !testOnlyDeliveryFence)) {
             DPRINTF(Commit,
                     "[tid:%i] [sn:%llu] "
                     "Waiting for all stores to writeback.\n",

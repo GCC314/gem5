@@ -443,6 +443,12 @@ void initializeTBE(TBE tbe, Addr addr, int storSlot) {
   tbe.ubccStoreRequester := -1;
   tbe.ubccPermissionEpoch := static_cast(Addr, "value", 0);
   tbe.ubccWriteDisposition := 0;
+  tbe.outer_order_seq := static_cast(uint64_t, "value", 0);
+  tbe.outer_order_cpu := static_cast(uint32_t, "value", 0);
+  tbe.outer_order_context := static_cast(uint32_t, "value", 0);
+  tbe.outer_order_generation := static_cast(uint64_t, "value", 0);
+  tbe.outer_order_acquire := false;
+  tbe.outer_order_release := false;
 
    // v4: Derive epRnfMachineID from epRnfMachineVersion
   if (epRnfMachineVersion >= 0) {
@@ -495,6 +501,12 @@ TBE allocateRequestTBE(Addr addr, CHIRequestMsg in_msg), return_by_pointer="yes"
 
   tbe.isSeqReqValid := in_msg.isSeqReqValid;
   tbe.seqReq := in_msg.seqReq;
+  tbe.outer_order_seq := in_msg.outer_order_seq;
+  tbe.outer_order_cpu := in_msg.outer_order_cpu;
+  tbe.outer_order_context := in_msg.outer_order_context;
+  tbe.outer_order_generation := in_msg.outer_order_generation;
+  tbe.outer_order_acquire := in_msg.outer_order_acquire;
+  tbe.outer_order_release := in_msg.outer_order_release;
   tbe.is_local_pf := in_msg.is_local_pf;
   tbe.is_remote_pf := in_msg.is_remote_pf;
 
@@ -751,6 +763,12 @@ void prepareRequest(TBE tbe, CHIRequestType type, CHIRequestMsg & out_msg) {
   tbe.pendReqType := type;
   out_msg.isSeqReqValid := tbe.isSeqReqValid;
   out_msg.seqReq := tbe.seqReq;
+  out_msg.outer_order_seq := tbe.outer_order_seq;
+  out_msg.outer_order_cpu := tbe.outer_order_cpu;
+  out_msg.outer_order_context := tbe.outer_order_context;
+  out_msg.outer_order_generation := tbe.outer_order_generation;
+  out_msg.outer_order_acquire := tbe.outer_order_acquire;
+  out_msg.outer_order_release := tbe.outer_order_release;
   out_msg.is_local_pf := false;
   out_msg.is_remote_pf := tbe.is_local_pf || tbe.is_remote_pf;
   out_msg.txnId := tbe.txnId;
@@ -850,6 +868,12 @@ void prepareRequestRetry(TBE tbe, CHIRequestMsg & out_msg) {
   out_msg.retToSrc := tbe.pendReqRetToSrc;
   out_msg.isSeqReqValid := tbe.isSeqReqValid;
   out_msg.seqReq := tbe.seqReq;
+  out_msg.outer_order_seq := tbe.outer_order_seq;
+  out_msg.outer_order_cpu := tbe.outer_order_cpu;
+  out_msg.outer_order_context := tbe.outer_order_context;
+  out_msg.outer_order_generation := tbe.outer_order_generation;
+  out_msg.outer_order_acquire := tbe.outer_order_acquire;
+  out_msg.outer_order_release := tbe.outer_order_release;
   out_msg.is_local_pf := false;
   out_msg.is_remote_pf := tbe.is_local_pf || tbe.is_remote_pf;
   out_msg.atomic_op.clear();
@@ -1358,6 +1382,15 @@ State getNextState(Addr address) {
 
 int scLockLatency() {
   return sc_lock_multiplier * sc_lock_base_latency_cy;
+}
+
+void clearSEMonitor(Addr address) {
+  // Only CPU-facing caches own a sequencer/local monitor. Private L2s are
+  // also non-HN caches, but have no sequencer; their snoops reach the L1
+  // through the normal coherence path and invalidate its monitor there.
+  if (accepts_cpu_requests) {
+    sequencer.seInvalidateReservation(address);
+  }
 }
 
 void scLockIncLatency()

@@ -159,6 +159,12 @@ action(AllocateTBE_SeqRequest, desc="") {
       out_msg.fwdRequestor := machineID;
       out_msg.ubcc_ingress_socket := ubccRequesterSocket;
       out_msg.seqReq := in_msg.getRequestPtr();
+      out_msg.outer_order_seq := in_msg.outer_order_seq;
+      out_msg.outer_order_cpu := in_msg.outer_order_cpu;
+      out_msg.outer_order_context := in_msg.outer_order_context;
+      out_msg.outer_order_generation := in_msg.outer_order_generation;
+      out_msg.outer_order_acquire := in_msg.outer_order_acquire;
+      out_msg.outer_order_release := in_msg.outer_order_release;
       out_msg.isSeqReqValid := true;
       assert(in_msg.Prefetch == PrefetchBit:No);
       out_msg.is_local_pf := false;
@@ -368,6 +374,26 @@ action(Initiate_Request_Hazard, desc="") {
   tbe.use_DCT := false;
 
   tbe.actions.pushNB(Event:TagArrayRead);
+}
+
+action(Initiate_HAReadRecall_Hazard, desc="") {
+  assert(ha_node_observer && is_HN);
+  assert(tbe.epProxyOp == EpProxyOp:RecallShared);
+  tbe.updateDirOnCompAck := false;
+  tbe.dir_sharers.remove(tbe.epRnfMachineID);
+  tbe.actions.push(Event:ReadMissPipe);
+  if (tbe.dir_sharers.count() > 0) {
+    tbe.actions.push(Event:SendSnpShared);
+    tbe.actions.push(Event:WaitCompAck);
+    tbe.actions.pushNB(Event:SendCompData);
+  } else if (tbe.dataValid && tbe.dataBlkValid.isFull()) {
+    tbe.actions.push(Event:WaitCompAck);
+    tbe.actions.pushNB(Event:SendCompData);
+  } else {
+    assert(!tbe.dataMaybeDirtyUpstream);
+    tbe.actions.push(Event:WaitCompAck);
+    tbe.actions.pushNB(Event:SendCompUCResp);
+  }
 }
 
 action(Initiate_Request_DVM, desc="") {
@@ -1217,14 +1243,19 @@ action(Initiate_StoreHit, desc="") {
 
 action(Initiate_StoreMiss, desc="") {
   if (sequencer.needsHAPermission(tbe.addr)) {
-    // HA Home permission/data is the outer transaction. Do not emit a legacy
-    // ReadUnique before it. First publish an authoritative Home read locally;
-    // only then form the full-line HA write payload from that base value.
     tbe.doCacheFill := true;
     tbe.dataToBeInvalid := false;
     tbe.haStoreMissFill := true;
     tbe.haStoreExternalHit := true;
-    tbe.actions.push(Event:HAStoreReadPermission);
+    if (sequencer.haDirectStoreMissEnabled() &&
+        sequencer.isStoreConditional(tbe.addr) == false) {
+      // Ablation: use one HA write transaction; the HA controller returns the
+      // authoritative/merged line as part of that write grant.
+      tbe.actions.push(Event:HAStorePermission);
+    } else {
+      // Reference path: publish an HA read locally before requesting write.
+      tbe.actions.push(Event:HAStoreReadPermission);
+    }
   } else if (tbe.doCacheFill) {
     tbe.actions.push(Event:SendReadUnique);
     tbe.actions.push(Event:CheckCacheFill);
@@ -1389,9 +1420,15 @@ action(Initiate_AtomicNoReturn_SC, desc="") {
 action(Initiate_StoreUpgrade, desc="") {
   assert(tbe.dataValid);
   assert(is_valid(cache_entry));
-  if (sequencer.needsHAPermission(tbe.addr)) {
+  if (sequencer.needsHAPermission(tbe.addr) &&
+      (sequencer.isStoreConditional(tbe.addr) == false ||
+       sequencer.haStoreConditionalCommitReady(tbe.addr))) {
     // The typed HA write replaces the legacy CleanUnique/UpgradeReq for a
     // shared line. The current data block supplies the full-line base value.
+    // A store-conditional joins this path only when its monitor already
+    // matches, so the HA publication barrier retires same-node L1 copies
+    // before the conditional publishes its data; a failing SC keeps the
+    // legacy path and never writes.
     tbe.haStoreExternalHit := true;
     tbe.actions.push(Event:HAStorePermission);
   } else {
@@ -1824,6 +1861,11 @@ action(Initiate_InvalidationSnoop, desc="") {
 
 action(Initiate_SnpShared, desc="") {
   // Handles both SnpShared,SnpSharedFwd,SnpNotSharedDirtyFwd
+  // These snoops relinquish unique/dirty ownership without evicting the
+  // cache block, so they do not pass through Profile_Eviction. Clear the
+  // CPU-facing SE reservation here, including the snoop-hazard path.
+  // SnpOnce preserves the line state and must not use this hook.
+  clearSEMonitor(address);
   tbe.actions.push(Event:SnpSharedPipe);
   if (tbe.dir_ownerExists) {
     assert(tbe.dataMaybeDirtyUpstream);
@@ -3093,6 +3135,7 @@ action(UpdateDataState_FromADataResp, desc="") {
     DPRINTF(RubyGenerated, "Atomic before %s\n", tbe.dataBlk);
 
     tbe.oldDataBlk := tbe.dataBlk;
+    assert(outerAtomicAddress(tbe.addr) == false);
     tbe.dataBlk.atomicPartial(tbe.dataBlk, tbe.atomic_op);
     tbe.dataBlk.clearAtomicLogEntries();
     tbe.dataDirty := true;
@@ -3323,8 +3366,17 @@ action(Receive_ReqResp, desc="") {
     // advertised ownership. This covers EP-RNF upgrade-abandon (Comp_UC) and
     // stale copyback (CompDBIDResp); both must stop publishing valid old data.
     if (in_msg.stale) {
+      // A snoop may have already downgraded this pending copyback to SC.
+      // The downstream still records this clean sharer and expects SC, not I.
+      // Retain ONLY clean shared data; never retain stale unique/dirty data.
+      bool retain_clean_shared :=
+          (in_msg.type == CHIResponseType:CompDBIDResp) &&
+          tbe.dataValid && (tbe.dataUnique == false) &&
+          (tbe.dataDirty == false);
       tbe.is_stale := true;
-      tbe.dataValid := false;
+      if (retain_clean_shared == false) {
+        tbe.dataValid := false;
+      }
       if (in_msg.type == CHIResponseType:CompDBIDResp) {
         // A stale copyback must use CBWrData_I/SC, not publish an old dirty
         // unique payload that the downstream no longer recognizes as owner.
@@ -4307,6 +4359,9 @@ action(CheckCacheFill, desc="") {
   } else if (need_fill && cache.cacheAvail(address)) {
     // don't have a cache block, but there is space to allocate one
     set_cache_entry(cache.allocate(address, new CacheEntry));
+    if (accepts_cpu_requests) {
+      sequencer.llscSyncCacheMonitor(address);
+    }
     tbe.actions.pushFront(Event:DataArrayWriteOnFill);
     tbe.actions.pushFront(Event:FillPipe);
 
@@ -4485,7 +4540,8 @@ action(Callback_StoreHit, desc="") {
          (tbe.reqType == CHIRequestType:Store));
   if (tbe.is_local_pf == false) {
     assert(tbe.dataValid);
-    int ha_gate := sequencer.requestHAStorePermission(tbe.addr, tbe.dataBlk);
+    int ha_gate := sequencer.requestHAStorePermission(tbe.addr, tbe.dataBlk,
+                         tbe.dataValid && tbe.dataBlkValid.isFull());
     if (ha_gate == 1) {
       tbe.haStoreExternalHit := false;
       tbe.actions.pushFront(Event:HAStorePermission);
@@ -4512,6 +4568,7 @@ action(Callback_AtomicHit, desc="") {
 
   DataBlock oldDataBlk;
   oldDataBlk := tbe.dataBlk;
+  assert(outerAtomicAddress(tbe.addr) == false);
   tbe.dataBlk.atomicPartial(tbe.dataBlk, tbe.atomic_op);
   tbe.dataBlk.clearAtomicLogEntries();
 
@@ -4549,7 +4606,8 @@ action(Callback_Miss, desc="") {
 
   } else if (tbe.dataValid && ((tbe.reqType == CHIRequestType:Store) ||
                                (tbe.reqType == CHIRequestType:StoreLine))) {
-    int ha_gate := sequencer.requestHAStorePermission(tbe.addr, tbe.dataBlk);
+    int ha_gate := sequencer.requestHAStorePermission(tbe.addr, tbe.dataBlk,
+                         tbe.dataValid && tbe.dataBlkValid.isFull());
     if (ha_gate == 1) {
       tbe.haStoreExternalHit := true;
       // Complete the real CHI fill/CompAck before parking on Home Write.
@@ -4593,6 +4651,7 @@ action(Callback_Miss, desc="") {
 
     DataBlock oldDataBlk;
     oldDataBlk := tbe.dataBlk;
+    assert(outerAtomicAddress(tbe.addr) == false);
     tbe.dataBlk.atomicPartial(tbe.dataBlk, tbe.atomic_op);
     tbe.dataBlk.clearAtomicLogEntries();
 
@@ -4639,7 +4698,8 @@ action(Callback_WriteUnique, desc="") {
   assert((tbe.reqType == CHIRequestType:StoreLine) ||
          (tbe.reqType == CHIRequestType:Store));
   assert(tbe.dataValid == false);
-  int ha_gate := sequencer.requestHAStorePermission(tbe.addr, tbe.dataBlk);
+  int ha_gate := sequencer.requestHAStorePermission(tbe.addr, tbe.dataBlk,
+                         tbe.dataValid && tbe.dataBlkValid.isFull());
   if (ha_gate == 1) {
     tbe.haStoreExternalHit := true;
     tbe.actions.pushFront(Event:HAStorePermission);
@@ -4668,7 +4728,8 @@ action(Callback_HAStorePermission, desc="") {
   assert(is_valid(tbe));
   assert((tbe.reqType == CHIRequestType:StoreLine) ||
          (tbe.reqType == CHIRequestType:Store));
-  int ha_gate := sequencer.requestHAStorePermission(tbe.addr, tbe.dataBlk);
+  int ha_gate := sequencer.requestHAStorePermission(tbe.addr, tbe.dataBlk,
+                         tbe.dataValid && tbe.dataBlkValid.isFull());
   assert(ha_gate != 0);
   if (ha_gate == 1) {
     tbe.actions.pushFront(Event:HAStorePermission);
@@ -4864,7 +4925,17 @@ action(AckHAReadThenStartStore, desc="") {
   assert(is_valid(tbe));
   assert(tbe.haStoreMissFill);
   sequencer.notifyEndpointPublication(tbe.addr);
-  tbe.actions.pushFront(Event:HAStorePermission);
+  if (sequencer.isStoreConditional(tbe.addr)) {
+    // SC is encoded as Store in CHI, but is not an ordinary HA Write.
+    // The read fill must not recreate a cache lock or dirty the clean base.
+    // This callback checks/consumes the real monitor, fails without copying
+    // the SC payload, and reissues aliases instead of completing them here.
+    assert(tbe.dataValid && tbe.dataBlkValid.isFull());
+    assert(tbe.dataDirty == false && tbe.dataUnique == false);
+    sequencer.completeHAStoreConditionalMiss(tbe.addr, tbe.dataBlk);
+  } else {
+    tbe.actions.pushFront(Event:HAStorePermission);
+  }
 }
 
 action(Finalize_EndpointPublication, desc="") {
@@ -4880,6 +4951,8 @@ action(Finalize_EndpointPublication, desc="") {
   // through the SLICC sequencer interface.
   if (accepts_cpu_requests && tbe.isSeqReqValid) {
     sequencer.notifyEndpointPublication(tbe.addr);
+    sequencer.notifyOuterAccessPublished(tbe.outer_order_seq,
+        tbe.outer_order_cpu, tbe.outer_order_context, tbe.outer_order_generation);
   }
 }
 
@@ -4959,6 +5032,9 @@ action(Profile_Eviction, desc="") {
     DPRINTF(RubyGenerated, "Sending invalidation for %#x to the sequencer\n", address);
     sequencer.evictionCallback(address);
   }
+  // Monitor invalidation is a coherence requirement, independent of whether
+  // the CPU model subscribes to eviction notifications.
+  clearSEMonitor(address);
   if (use_prefetcher && is_valid(cache_entry)) {
     pfProxy.notifyPfEvict(address, cache_entry.HWPrefetched, cache_entry.requestor);
   }

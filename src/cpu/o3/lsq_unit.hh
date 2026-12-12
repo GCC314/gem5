@@ -357,6 +357,12 @@ class LSQUnit
 
     /** Returns if there are any stores to writeback. */
     bool hasStoresToWB() { return storesToWB; }
+    // TEST-ONLY fence delivery: all predecessors must already be admitted to
+    // Ruby (with immutable order identities), not merely committed to the SQ.
+    bool hasUnsentStoresToWB() {
+        return isStoreBlocked || (storeWBIt.dereferenceable() &&
+            storeWBIt->valid() && storeWBIt->canWB());
+    }
 
     /** Returns the number of stores to writeback. */
     int numStoresToWB() { return storesToWB; }

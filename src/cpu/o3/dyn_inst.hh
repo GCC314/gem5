@@ -362,7 +362,12 @@ class DynInst : public ExecContext, public RefCounted
      * Saved memory request (needed when the DTB address translation is
      * delayed due to a hw page table walk).
      */
-    LSQ::LSQRequest *savedRequest;
+    LSQ::LSQRequest *savedRequest = nullptr;
+
+    // A completed LSQ request may be released before architectural retirement.
+    // Keep only an actual fence's shared request, never dereference the raw
+    // translation pointer from the unconditional Commit retirement hook.
+    RequestPtr outerFenceRequest;
 
     /////////////////////// Checker //////////////////////
     // Need a copy of main request pointer to verify on writes.
@@ -1101,22 +1106,8 @@ class DynInst : public ExecContext, public RefCounted
     }
 
     /** Called at the commit stage to update the misc. registers. */
-    void
-    updateMiscRegs()
-    {
-        // @todo: Pretty convoluted way to avoid squashing from happening when
-        // using the TC during an instruction's execution (specifically for
-        // instructions that have side-effects that use the TC).  Fix this.
-        // See cpu/o3/dyn_inst_impl.hh.
-        bool no_squash_from_TC = thread->noSquashFromTC;
-        thread->noSquashFromTC = true;
-
-        for (int i = 0; i < _destMiscRegIdx.size(); i++)
-            cpu->setMiscReg(
-                _destMiscRegIdx[i], _destMiscRegVal[i], threadNumber);
-
-        thread->noSquashFromTC = no_squash_from_TC;
-    }
+    void updateMiscRegs();
+    void retireOuterFence();
 
     void
     forwardOldRegs()

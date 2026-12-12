@@ -13,6 +13,12 @@ namespace ruby {
 
 // Forward-declare EPBackend for the self-test hook signature.
 class EPBackend;
+static_assert(static_cast<uint16_t>(CoherenceMessageType::AtomicReq)==37 &&
+              static_cast<uint16_t>(CoherenceMessageType::AtomicResp)==38 &&
+              static_cast<uint16_t>(CoherenceMessageType::AtomicAck)==39,"atomic wire numbering");
+static_assert(sizeof(AtomicChildContext)==40,"atomic child association");
+static_assert(sizeof(UBAtomicReqBody)==72 && sizeof(UBAtomicRespBody)==72 &&
+              sizeof(UBAtomicAckBody)==16,"atomic wire lengths");
 
 // ---- sizeof checks (paranoid: keep message size bounded) ----
 static_assert(sizeof(cc::glob::UBMetaRNFLineReadReqBody) <= 8,
@@ -74,8 +80,18 @@ static_assert(
 // ---- CoherenceMessageHeader packing: ensure no unexpected holes ----
 // The header is used as the wire-format envelope; a size change would
 // silently break serialization between gem5 and ubio.
-static_assert(sizeof(cc::glob::CoherenceMessageHeader) == 80,
-              "CoherenceMessageHeader size must be 80 bytes (wire format)");
+static_assert(sizeof(cc::glob::CoherenceMessageHeader) == 120,
+               "Phase1 header includes stable 40-byte order stamp");
+static_assert(static_cast<uint16_t>(CoherenceMessageType::OuterFenceReq) == 42 &&
+              static_cast<uint16_t>(CoherenceMessageType::OuterFenceResp) == 43,
+              "noncollective fences are append-only");
+static_assert(sizeof(UBOuterFenceReqBody) == 72 &&
+              sizeof(UBOuterFenceRespBody) == 64 &&
+              offsetof(CoherenceMessageHeader, order) == 80,
+              "Phase1 fence wire fingerprint");
+static_assert(std::is_trivially_copyable<UBOuterFenceReqBody>::value &&
+              std::is_trivially_copyable<UBOuterFenceRespBody>::value,
+              "fences must remain fixed wire PODs");
 
 // ---- HA additions: append-only enum values and fixed wire layouts ----
 static_assert(static_cast<uint16_t>(cc::glob::CoherenceMessageType::PeerExit) == 30,
@@ -165,8 +181,8 @@ static_assert(offsetof(cc::glob::UBHAPresenceProbeRespBody, action) == 0 &&
               "HA probe response offsets changed");
 static_assert(sizeof(cc::glob::CoherenceMessageBody) == 264,
               "HA additions must not grow the message body ABI");
-static_assert(sizeof(cc::glob::CoherenceMessage) == 344,
-              "HA additions must not grow the message wire ABI");
+static_assert(sizeof(cc::glob::CoherenceMessage) == 384,
+               "Phase1 wire ABI is header120 + body264");
 static_assert(std::is_copy_assignable<cc::glob::UBHAPermissionRespBody>::value,
               "HA permission responses must be cacheable for async polling");
 static_assert(std::is_copy_assignable<cc::glob::UBHAPresenceProbeRespBody>::value,

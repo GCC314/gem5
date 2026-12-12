@@ -42,6 +42,7 @@
 #ifndef __CPU_BASE_HH__
 #define __CPU_BASE_HH__
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -314,6 +315,54 @@ class BaseCPU : public ClockedObject
 
     /// Given a thread num get tho thread context for it
     virtual ThreadContext *getContext(int tn) { return threadContexts[tn]; }
+
+    /** SE control-side entries. These use real ThreadContext lifecycle calls;
+     * monitor state is owned by the ThreadContext/ISA/Sequencer hooks. */
+    void phase1SuspendContext(ThreadID thread = 0);
+    void phase1ActivateContext(ThreadID thread = 0);
+    void phase1ReleasePendingLl(ThreadID thread = 0);
+    void phase1DrainClosed(ThreadID thread = 0);
+    /** Report this node's completed local drain to the distributed drain
+     * coordinator (all local socket planes). */
+    void phase1DrainArrive(uint64_t mask, uint64_t seq);
+    /** Terminate a parked test-only context (e.g. a migration spare) through
+     * the real CPU halt/exit path instead of resuming stale architectural
+     * state into guest code. */
+    virtual void phase1HaltContext(ThreadID thread = 0);
+    /** True while a Phase1 lifecycle control intentionally parks a context. */
+    bool phase1Parked(ThreadID thread) const;
+    /** True while the context is architecturally Suspended (e.g. in a
+     * guest barrier) and must stay parked across an unrelated drain. */
+    bool phase1ContextSuspended(ThreadID thread = 0) const;
+
+    /** Move a suspended SE context to a parked CPU without moving its memory
+     * ports. The whole simulator must have completed a real drain first.
+     * Returns the physical destination CPU id for Python's active-CPU map. */
+    int phase1MigrateContext(uint32_t target_socket, uint64_t round,
+                            ThreadID thread = 0);
+
+    /** Models with separate frontend PCs refresh them after a drained TC move.
+     * No ports are rebound here. */
+    virtual void phase1ContextMoved(ThreadID thread);
+
+    /** Syscall 438 dispatch. Returns a Linux-style negative errno on failure. */
+    int phase1Control(ThreadID thread, uint64_t operation, uint64_t round,
+                      uint64_t argument);
+
+    /** EP installs an actual injection implementation for each connected CPU.
+     * A missing handler is explicitly unsupported, never a successful arm. */
+    using Phase1InjectionHandler =
+        std::function<int(ThreadContext *, uint64_t, uint64_t)>;
+    void phase1SetInjectionHandler(Phase1InjectionHandler handler);
+
+    struct Phase1ControlState
+    {
+        bool valid = false;
+        unsigned operation = 0;
+        uint64_t round = 0;
+        uint64_t argument = 0;
+    };
+    const Phase1ControlState &phase1ControlState(ThreadID thread) const;
 
     /// Get the number of thread contexts available
     unsigned
@@ -706,6 +755,9 @@ class BaseCPU : public ClockedObject
 
   private:
     std::vector<AddressMonitor> addressMonitor;
+    std::vector<Phase1ControlState> phase1Controls;
+    Phase1InjectionHandler phase1InjectionHandler;
+    ThreadContext *phase1Context(ThreadID thread);
 
   public:
     void armMonitor(ThreadID tid, Addr address);

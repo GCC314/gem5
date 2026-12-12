@@ -51,6 +51,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -262,6 +264,10 @@ class Request : public Extensible<Request>
         /** TLBI_EXT_SYNC_COMP seems to be the largest value
             of FlagsType, so HAS_NO_ADDR's value is that << 1 */
         HAS_NO_ADDR                = 0x0001000000000000,
+        /** Asynchronous PE-local architecture fence (not a rendezvous). */
+        OUTER_FENCE                = 0x0002000000000000,
+        OUTER_DSB                  = 0x0004000000000000,
+        OUTER_FENCE_OPTION         = 0x0F00000000000000,
         // clang-format on
     };
     static const FlagsType STORE_NO_DATA = CACHE_BLOCK_ZERO |
@@ -468,6 +474,13 @@ class Request : public Extensible<Request>
 
     /** A pointer to an atomic operation */
     AtomicOpFunctorPtr atomicOpFunctor = nullptr;
+    AtomicDescriptor _atomicDescriptor;
+    uint64_t _outerOrderSeq = 0;
+    uint32_t _outerOrderCpu = 0, _outerOrderContext = 0;
+    uint64_t _outerOrderGeneration = 0;
+    uint64_t _outerFenceId = 0;
+    bool _outerOrderSquashed = false;
+    uint8_t _outerShareability = 0;
 
     LocalAccessor _localAccessor;
 
@@ -530,6 +543,12 @@ class Request : public Extensible<Request>
     {
         atomicOpFunctor.reset(other.atomicOpFunctor ?
                                 other.atomicOpFunctor->clone() : nullptr);
+        _atomicDescriptor = other._atomicDescriptor;
+        setOuterOrder(other._outerOrderSeq, other._outerOrderCpu,
+                      other._outerOrderContext, other._outerOrderGeneration);
+        _outerFenceId = other._outerFenceId;
+        _outerOrderSquashed = other._outerOrderSquashed;
+        _outerShareability = other._outerShareability;
     }
 
     ~Request() {}
@@ -597,6 +616,11 @@ class Request : public Extensible<Request>
         accessDelta = 0;
         translateDelta = 0;
         atomicOpFunctor = std::move(amo_op);
+        _atomicDescriptor = atomicOpFunctor ? atomicOpFunctor->outerAtomic : AtomicDescriptor{};
+        setOuterOrder(0, 0, 0, 0);
+        _outerFenceId = 0;
+        _outerOrderSquashed = false;
+        _outerShareability = 0;
         _localAccessor = nullptr;
     }
 
@@ -761,6 +785,9 @@ class Request : public Extensible<Request>
         return (bool)atomicOpFunctor;
     }
 
+    const AtomicDescriptor &getAtomicDescriptor() const { return _atomicDescriptor; }
+    void setAtomicDescriptor(const AtomicDescriptor &desc) { _atomicDescriptor = desc; }
+
     AtomicOpFunctor *
     getAtomicOpFunctor()
     {
@@ -772,6 +799,7 @@ class Request : public Extensible<Request>
     setAtomicOpFunctor(AtomicOpFunctorPtr amo_op)
     {
         atomicOpFunctor = std::move(amo_op);
+        _atomicDescriptor = atomicOpFunctor ? atomicOpFunctor->outerAtomic : AtomicDescriptor{};
     }
 
 
@@ -1069,7 +1097,48 @@ class Request : public Extensible<Request>
         return (isTlbi() || isTlbiSync() ||
                 isTlbiExtSync() || isTlbiExtSyncComp());
     }
-    bool isMemMgmt() const { return isTlbiCmd() || isHTMCmd(); }
+    bool isOuterFence() const { return _flags.isSet(OUTER_FENCE); }
+    bool isOuterDsb() const { return _flags.isSet(OUTER_DSB); }
+    uint8_t getOuterFenceOption() const
+    { return (_flags & OUTER_FENCE_OPTION) >> 56; }
+    bool isMemMgmt() const
+    { return isTlbiCmd() || isHTMCmd() || isOuterFence(); }
+
+    static bool outerOrderEnabled()
+    {
+        static const bool enabled = [] {
+            const char *v = std::getenv("EP_OUTER_ORDER");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        return enabled;
+    }
+
+    static Flags outerFenceFlags(bool dsb, uint8_t option)
+    {
+        return Flags(OUTER_FENCE | HAS_NO_ADDR | STRICT_ORDER |
+                     (dsb ? OUTER_DSB : 0) |
+                     (uint64_t(option & 15) << 56));
+    }
+
+    void setOuterOrder(uint64_t seq, uint32_t cpu, uint32_t context,
+                       uint64_t generation)
+    {
+        _outerOrderSeq = seq;
+        _outerOrderCpu = cpu;
+        _outerOrderContext = context;
+        _outerOrderGeneration = generation;
+    }
+    uint64_t getOuterOrderSeq() const { return _outerOrderSeq; }
+    uint32_t getOuterOrderCpu() const { return _outerOrderCpu; }
+    uint32_t getOuterOrderContext() const { return _outerOrderContext; }
+    uint64_t getOuterOrderGeneration() const { return _outerOrderGeneration; }
+    uint64_t getOuterFenceId() const { return _outerFenceId; }
+    void setOuterFenceId(uint64_t id) { _outerFenceId = id; }
+    bool outerOrderSquashed() const { return _outerOrderSquashed; }
+    void squashOuterOrder() { _outerOrderSquashed = true; }
+    /** SE Normal coherent mapping: 0=unspecified, 1=ISH, 2=OSH. */
+    void setOuterShareability(bool inner) { _outerShareability = inner ? 1 : 2; }
+    uint8_t getOuterShareability() const { return _outerShareability; }
 
     bool
     isAtomic() const
@@ -1089,11 +1158,13 @@ class Request : public Extensible<Request>
     bool isToPOC() const { return _flags.isSet(DST_POC); }
     Flags getDest() const { return _flags & DST_BITS; }
 
-    bool isAcquire() const { return _cacheCoherenceFlags.isSet(ACQUIRE); }
+    bool isAcquire() const
+    { return _flags.isSet(ACQUIRE) || _cacheCoherenceFlags.isSet(ACQUIRE); }
     bool
     isAcquirePC() const
     {
-        return _cacheCoherenceFlags.isSet(ACQUIRE_PC);
+        return _flags.isSet(ACQUIRE_PC) ||
+               _cacheCoherenceFlags.isSet(ACQUIRE_PC);
     }
 
     /**

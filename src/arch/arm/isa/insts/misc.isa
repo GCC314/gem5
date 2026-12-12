@@ -1098,6 +1098,7 @@ let {{
     exec_output += PredOpExecute.subst(setendIop)
 
     clrexCode = '''
+        xc->tcBase()->getIsaPtr()->globalClearExclusive(xc);
         LLSCLock = 0;
     '''
     clrexIop = ArmInstObjParams("clrex", "Clrex","PredOp",

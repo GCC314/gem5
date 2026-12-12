@@ -84,7 +84,8 @@ class UBAdapter : public SimObject
         uint64_t *outGrantEpoch,
         int *outPendingInvCount, uint64_t *outPendingInvMask,
         uint64_t *outCommittedEpoch,
-        DataBlock *outGrantData, bool *outGrantDataValid);
+         DataBlock *outGrantData, bool *outGrantDataValid,
+         const cc::order::Stamp &order = {});
 
     // ---- Phase 3: EPBackend→UBCC synchronous paths ----
     int sendWritebackReq(uint64_t homePa, int requesterNode,
@@ -105,7 +106,8 @@ class UBAdapter : public SimObject
                        uint64_t *outCommittedEpoch,
                        int homeNode, int homeSocket,
                        bool checkOnly = false,
-                       bool forceWire = false);
+                        bool forceWire = false,
+                        const cc::order::Stamp &order = {});
 
     int sendUpgradeDoneReq(uint64_t homePa, int requesterNode,
                            uint64_t epoch, uint64_t reqId,
@@ -115,8 +117,10 @@ class UBAdapter : public SimObject
                      uint64_t epoch, uint64_t reqId,
                              int homeNode, int homeSocket);
     bool sendClearReqOneWay(uint64_t linePa, int srcNode,
-                            uint64_t epoch, uint64_t reqId,
-                            int homeNode, int homeSocket);
+                             uint64_t epoch, uint64_t reqId,
+                             int homeNode, int homeSocket);
+    bool replayTestOnlyQueueClear(const cc::order::Stamp &parent, uint64_t homePa,
+                                 std::function<void()> completion);
 
     // Cross-node EPBackend→EPBackend (fire-and-forget via router)
     void sendRecallReqToOwner(int targetNode,
@@ -185,7 +189,9 @@ class UBAdapter : public SimObject
                              uint64_t permissionEpoch, uint64_t byteMask,
                              const uint8_t *writeData,
                             int dstNode, int dstSocket, uint64_t &ioReqId,
-                            UBHAPermissionRespBody &outResp);
+                             UBHAPermissionRespBody &outResp,
+                              bool fullLineValid = false,
+                              const cc::order::Stamp &order = {});
     bool sendHAPermissionAck(uint64_t linePa, HAOperation operation,
                              HAStatus status, uint64_t permissionEpoch,
                              int dstNode, int dstSocket, uint64_t reqId);
@@ -211,6 +217,28 @@ class UBAdapter : public SimObject
      * Routes to the appropriate handler based on message type.
      */
     void recvFromRouter(const CoherenceMessage &msg);
+    bool sendAtomicReq(uint64_t localPa, uint64_t homePa, int homeNode,
+                        int homeSocket, UBAtomicReqBody desc,
+                        std::function<void(const UBAtomicRespBody&)> completion,
+                        const cc::order::Stamp &order = {});
+    bool sendAtomicAck(const CoherenceMessage &response, uint64_t through);
+    void releaseReservation(uint64_t localPa, uint64_t homePa, int homeNode, int homeSocket,
+                             UBReservationReleaseBody release,
+                             std::function<void()> completion = {});
+    size_t pendingReservationReleases() const { return _releaseRetries.size(); }
+    size_t pendingOrderAcks() const {
+        return _orderAckRetries.size() + _orderedAtomicResults.size();
+    }
+    void printOrderState(bool final = false) const;
+    size_t exitResponsibilities() const;
+    bool orderInjectionPending() const;
+    bool sendOuterFence(int homeNode, int homeSocket,
+                         const UBOuterFenceReqBody&, std::function<void()>,
+                          bool injection = false);
+    void setFenceFailure(std::function<void()> failure) { _fenceFailure = std::move(failure); }
+    void retryAtomics();
+    void startAtomicProbe(const CoherenceMessage &request);
+    bool acceptAtomicProbe(const CoherenceMessage &response);
 
     /** Event-driven response processing. Replaces busy-poll transportRecv. */
     void wakeup();
@@ -226,6 +254,60 @@ class UBAdapter : public SimObject
     /** The router for UBCC→Adapter messages. */
 
   private:
+    std::function<void()> _fenceFailure;
+    std::map<std::pair<uint64_t, uint64_t>, cc::order::Stamp> _invalidationOrders;
+    struct OrderRetry {
+        CoherenceMessage request;
+        Tick retry = 0;
+        std::function<void()> completion;
+        std::function<void()> failure;
+    };
+    std::map<uint64_t, OrderRetry> _fenceRetries;
+    using OrderAckKey = std::tuple<CoherenceMessageType, int, int, uint64_t>;
+    std::map<OrderAckKey, OrderRetry> _orderAckRetries;
+    std::map<uint64_t, std::function<void()>> _releaseCompletions;
+    using FenceWireKey = std::tuple<cc::order::Stream, uint64_t, uint64_t,
+                                   uint64_t, uint64_t, int, int>;
+    std::map<FenceWireKey, uint64_t> _fenceWireIds;
+    std::map<cc::order::Stream, uint64_t> _fenceRetired;
+    std::map<std::pair<CoherenceMessageType, uint64_t>, OrderRetry> _ordinaryRetries;
+    void rememberOrdinary(const CoherenceMessage&);
+    void confirmOrderAck(const CoherenceMessage&);
+    void sendTestOnlyHAClear(const CoherenceMessage&);
+    bool sendQueuedReliable(const CoherenceMessage&);
+    struct AtomicStream {
+        uint64_t next = 1, retired = 0, confirmed = 0;
+        std::set<uint64_t> received;
+        cc::order::ResultWatermark resultWatermark{64};
+    };
+    struct PendingAtomic {
+        CoherenceMessage request;
+        Tick retry = 0;
+        unsigned backoff = 0;
+        std::function<void(const UBAtomicRespBody&)> completion;
+        Tick lastSend = 0;
+        bool responseSeen = false;
+    };
+    using AtomicRoute = std::tuple<int,int,uint64_t>;
+    std::map<std::pair<int,int>,AtomicStream> _atomicStreams;
+    std::map<std::pair<int,int>,std::pair<CoherenceMessage,Tick>> _atomicAckRetries;
+    std::map<AtomicRoute,PendingAtomic> _pendingAtomics;
+    std::map<AtomicRoute, CoherenceMessage> _orderedAtomicResults;
+    std::map<uint64_t,std::pair<CoherenceMessage,Tick>> _releaseRetries;
+    uint64_t _releaseId = 1;
+    Tick _lastAtomicState = 0;
+    std::map<std::pair<uint64_t,uint64_t>,CoherenceMessage> _atomicChildren;
+    std::map<std::pair<uint64_t,uint64_t>,CoherenceMessage> _atomicChildResults;
+    std::deque<std::pair<uint64_t,uint64_t>> _atomicChildResultOrder;
+    bool _atomicProbeStarted = false;
+    struct AtomicProbe {
+        CoherenceMessage base, request;
+        UBAtomicRespBody saved;
+        unsigned stage = 0;
+        int tc = 0;
+        Tick retry = 0;
+    };
+    std::map<std::pair<int,int>,AtomicProbe> _atomicProbes;
     int _nodeId;
     int _socketId;
     int _numNodes;
@@ -244,9 +326,12 @@ class UBAdapter : public SimObject
 
     /** Send through the owned opaque framework port. */
     bool transportSend(const CoherenceMessage &msg);
+    bool transportSendRaw(const CoherenceMessage &msg);
     bool transportSendReliable(const CoherenceMessage &msg);
     void drainReliableOutputs();
     size_t pollVisibleMessages(Tick curT, size_t budget);
+    /** Two-phase drain: report a completed local drain for one socket. */
+    void sendDrainArrive(uint32_t mask, uint32_t seq, int sourceSocket);
 
     static void registerClockAdapter(UBAdapter *adapter);
     static void unregisterClockAdapter(UBAdapter *adapter);
@@ -303,6 +388,26 @@ class UBAdapter : public SimObject
 
     std::map<PendingKey, PendingTxn> _pendingByReqId;
     std::map<PendingKey, CoherenceMessage> _readyResponses;
+    // TEST-ONLY op=8 Clear has a callback consumer, never a polling owner.
+    // Bounded terminal identities absorb late exact retry responses.
+    std::map<uint64_t, CoherenceMessage> _testOnlyAsyncClearRequests;
+    std::map<uint64_t, CoherenceMessage> _clearRequests;
+    struct QueueClearFault {
+        CoherenceMessage request;
+        cc::order::Stamp parent;
+        std::function<void()> completion;
+        Tick droppedAt = 0;
+        unsigned responses = 0;
+        bool replayed = false;
+    };
+    std::map<uint64_t, QueueClearFault> _queueClearFaults;
+    std::map<uint64_t, CoherenceMessage> _completedQueueClears;
+    // Insertion order, independent of PA ordering. Active replay owns a copy
+    // in _queueClearFaults until both real duplicate responses arrive.
+    std::deque<uint64_t> _completedQueueClearFifo;
+    // Exact request descriptor is retained through polling consumption. A
+    // duplicate has no owner after erasure and cannot recreate a payload.
+    std::map<uint64_t, CoherenceMessage> _upgradeDoneRequests;
 
     /** Last response (for sync transportRecv fallback and recvFromRouter). */
     CoherenceMessage _lastResponse;
@@ -318,6 +423,7 @@ class UBAdapter : public SimObject
 
     std::function<void()> _onResponseWired;
     friend class EPSNFController;
+    friend class EPBackend;
 
     // Deferred async control messages (InvalidateReq/RecallReq/UpgradeAckNotify)
     std::deque<CoherenceMessage> _deferredControls;
@@ -326,6 +432,7 @@ class UBAdapter : public SimObject
     // Ordered, lossless-at-the-adapter-boundary output queue.  A full opaque
     // transport is retried by wakeup() without changing reqId or wire fields.
     std::deque<CoherenceMessage> _reliableOutputs;
+    bool _sePrimitives = false;
 };
 
 } // namespace ruby

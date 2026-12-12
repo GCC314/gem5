@@ -237,6 +237,9 @@ class Fetch
     /** Clear all thread-specific states*/
     void clearStates(ThreadID tid);
 
+    /** Terminal cleanup for a thread that will not be re-inserted. */
+    void haltThread(ThreadID tid);
+
     /** Handles retrying the fetch access. */
     void recvReqRetry();
 
@@ -271,6 +274,10 @@ class Fetch
 
     /** For priority-based fetch policies, need to keep update priorityList */
     void deactivateThread(ThreadID tid);
+    /** Stop a suspended thread's outstanding fetch and expose Idle. */
+    void suspendThread(ThreadID tid);
+    /** Resume fetch state for a re-activated thread. */
+    void activateThread(ThreadID tid);
   private:
     /** Reset this pipeline stage */
     void resetStage();

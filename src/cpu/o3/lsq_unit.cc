@@ -53,6 +53,10 @@
 #include "debug/LSQUnit.hh"
 #include "mem/packet.hh"
 #include "mem/request.hh"
+#include "config/ruby_protocol_chi.hh"
+#if RUBY_PROTOCOL_CHI
+#include "mem/ruby/system/Sequencer.hh"
+#endif
 
 namespace gem5
 {
@@ -976,6 +980,18 @@ LSQUnit::squash(const InstSeqNum &squashed_num)
               htmStarts, htmStops);
         }
         // Clear the smart pointer to make sure it is decremented.
+#if RUBY_PROTOCOL_CHI
+        if (loadQueue.back().hasRequest()) {
+            auto *request = loadQueue.back().request();
+            for (const auto &req : request->_reqs)
+                ruby::Sequencer::squashOuterOrder(req,
+                    request->_numOutstandingPackets != 0);
+        }
+        if(loadQueue.back().hasRequest() &&
+           !loadQueue.back().request()->_reqs.empty() &&
+           loadQueue.back().request()->mainReq()->isLLSC())
+            ruby::Sequencer::clearOuterMonitorContext(cpu->tcBase(lsqID)->contextId());
+#endif
         loadQueue.back().instruction()->setSquashed();
         loadQueue.back().clear();
 
@@ -1409,7 +1425,8 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
     auto store_it = load_inst->sqIt;
     assert (store_it >= storeWBIt);
     // End once we've reached the top of the LSQ
-    while (store_it != storeWBIt && !load_inst->isDataPrefetch()) {
+    while (store_it != storeWBIt && !load_inst->isDataPrefetch() &&
+           !request->mainReq()->isMemMgmt()) {
         // Move the index to one younger
         store_it--;
         assert(store_it->valid());

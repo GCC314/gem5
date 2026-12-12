@@ -331,7 +331,8 @@ def template DvmDeclare {{
 
       public:
         /// Constructor.
-        %(class_name)s(ExtMachInst machInst, uint64_t imm, bool dvm_enabled);
+        %(class_name)s(ExtMachInst machInst, uint64_t imm,
+                      bool dvm_enabled = false);
         Fault initiateAcc(ExecContext *, trace::InstRecord *) const override;
         Fault completeAcc(PacketPtr, ExecContext *,
                           trace::InstRecord *) const override;
@@ -376,8 +377,9 @@ def template DvmConstructor {{
         %(set_reg_idx_arr)s;
         %(constructor)s;
 
-        if (dvmEnabled) {
+        if (dvmEnabled || Request::outerOrderEnabled()) {
             flags[IsLoad] = true;
+            flags[IsNonSpeculative] = true;
         }
     }
 }};

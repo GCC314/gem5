@@ -43,6 +43,7 @@
 #include "cpu/o3/fetch.hh"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <list>
 #include <map>
@@ -319,6 +320,16 @@ Fetch::clearStates(ThreadID tid)
 }
 
 void
+Fetch::haltThread(ThreadID tid)
+{
+    // A halted thread is never inserted again. Clear its real queue/comm
+    // state, then expose the stage Idle instead of the startup Running state.
+    clearStates(tid);
+    assert(fetchQueue[tid].empty());
+    fetchStatus[tid] = Idle;
+}
+
+void
 Fetch::resetStage()
 {
     numInst = 0;
@@ -507,6 +518,39 @@ Fetch::deactivateThread(ThreadID tid)
     if (thread_it != priorityList.end()) {
         priorityList.erase(thread_it);
     }
+}
+
+void
+Fetch::suspendThread(ThreadID tid)
+{
+    // A suspended SE context must not leave an outstanding instruction fetch
+    // holding DrainManager open. The cache still owns the packet; dropping our
+    // request reference makes a late completion harmless (processCacheCompletion
+    // sees the identity mismatch and deletes it).
+    if (std::getenv("EP_LIFECYCLE_TRACE")) {
+        inform("[DEBUG-LIFECYCLE-FETCH] event=suspend cpu=%d tid=%d pc=%#lx "
+               "status=%d offset=%lu memreq=%d buffer_valid=%d tick=%lu",
+               cpu->cpuId(), tid, pc[tid]->instAddr(), (int)fetchStatus[tid],
+               fetchOffset[tid], memReq[tid] != NULL, fetchBufferValid[tid],
+               curTick());
+    }
+    memReq[tid] = NULL;
+    fetchStatus[tid] = Idle;
+    stalls[tid].drain = true;
+}
+
+void
+Fetch::activateThread(ThreadID tid)
+{
+    if (std::getenv("EP_LIFECYCLE_TRACE")) {
+        inform("[DEBUG-LIFECYCLE-FETCH] event=activate cpu=%d tid=%d pc=%#lx "
+               "status=%d offset=%lu memreq=%d buffer_valid=%d tick=%lu",
+               cpu->cpuId(), tid, pc[tid]->instAddr(), (int)fetchStatus[tid],
+               fetchOffset[tid], memReq[tid] != NULL, fetchBufferValid[tid],
+               curTick());
+    }
+    stalls[tid].drain = false;
+    fetchStatus[tid] = Running;
 }
 
 bool

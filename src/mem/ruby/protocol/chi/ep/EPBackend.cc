@@ -1,9 +1,14 @@
 #include "mem/ruby/protocol/chi/ep/EPBackend.hh"
+#include "mem/ruby/system/Sequencer.hh"
 
 #include <cstring>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <sstream>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "base/logging.hh"
 #include "debug/RubyCHIGeneric.hh"
@@ -17,6 +22,7 @@
 #include "mem/ruby/structures/CacheMemory.hh"
 #include "params/EPBackend.hh"
 #include "sim/cur_tick.hh"
+#include "sim/core.hh"
 
 namespace gem5
 {
@@ -67,7 +73,7 @@ EPBackend* EPBackend::getBackendInstance(int node_id)
 EPBackend::EPBackend(const Params &p)
   : SimObject(p),
     _nodeId(p.node_id),
-    _addrMap(p.num_nodes, p.num_sockets, 128ULL * 1024 * 1024),
+    _addrMap(p.num_nodes, p.num_sockets, cc::config::dsmSegmentBytes()),
     _metaRnf(p.meta_rnf),
     _numSockets(p.num_sockets),
     _ruby_system(p.ruby_system),
@@ -86,6 +92,36 @@ EPBackend::EPBackend(const Params &p)
                        p.ha_endpoint_profile == "ha"),
     _losslessOneWayClearEnabled(p.clear_profile == "lossless-oneway")
 {
+    const char *orderEnabled = std::getenv("EP_OUTER_ORDER");
+    _outerOrderEnabled = orderEnabled && std::string(orderEnabled) == "1";
+    const char *domain = std::getenv("EP_ORDER_DOMAIN");
+    fatal_if(domain && std::string(domain) != "split-ISH" &&
+             std::string(domain) != "wide-ISH", "Unknown EP_ORDER_DOMAIN");
+    _wideIsh = domain && std::string(domain) == "wide-ISH";
+    if (const char *session = std::getenv("M1_SESSION_ID"))
+        _orderSession = std::strtoull(session, nullptr, 0);
+    initOrderObservations();
+    auto capacity = [](const char *name, size_t fallback) {
+        const char *value = std::getenv(name);
+        if (!value) return fallback;
+        char *end = nullptr;
+        const auto n = std::strtoull(value, &end, 0);
+        fatal_if(!n || !end || *end || n > 1048576,
+                 "Invalid bounded queue capacity %s=%s", name, value);
+        return static_cast<size_t>(n);
+    };
+    _storeQueueCapacity = capacity("EP_STORE_QUEUE_CAPACITY", 64);
+    _storeQueueTotalCapacity = capacity("EP_STORE_QUEUE_TOTAL_CAPACITY", 4096);
+    const char *queueTc = std::getenv("EP_ORDER_TC");
+    const bool queueTest = cc::testonly::enabled() && queueTc &&
+        std::string(queueTc) == "262";
+    // The tested per-line queue, not the surrounding order ledger, must be
+    // the first admission limit. Keep real demand credits for unrelated work.
+    _outerOrder = OuterOrderTracker(capacity("EP_ORDER_CAPACITY",
+        queueTest ? std::max(size_t{128}, _storeQueueCapacity + 32) : 64),
+        capacity("EP_ORDER_STREAM_CAPACITY", 4096), 32, 8, _wideIsh);
+    // Ordered accesses require proof of Home consumption, including Clear.
+    if (_outerOrderEnabled) _losslessOneWayClearEnabled = false;
     fatal_if(p.ha_endpoint_profile != "ubcc" &&
              p.ha_endpoint_profile != "ha-vi" &&
              p.ha_endpoint_profile != "ha",
@@ -138,7 +174,12 @@ EPBackend::EPBackend(const Params &p)
     inform("[EPBACKEND-PROFILE] node=%d ha_endpoint_profile=%s "
            "clear_profile=%s reliability=%s\n", _nodeId,
            p.ha_endpoint_profile.c_str(), p.clear_profile.c_str(),
-           _losslessOneWayClearEnabled ? "eventual-delivery" : "clear-ack");
+            _losslessOneWayClearEnabled ? "eventual-delivery" : "clear-ack");
+    inform("[ORDER-MANIFEST] node=%d enabled=%d domain=%s capacity=%lu "
+           "store_capacity=%lu store_total_capacity=%lu session=%lu\n",
+           _nodeId, _outerOrderEnabled, _wideIsh ? "wide-ISH" : "split-ISH",
+           _outerOrder.capacity(), _storeQueueCapacity,
+           _storeQueueTotalCapacity, _orderSession);
 }
 
 // v4-dual-socket: per-socket EP-SNF registration (§3.6)
@@ -223,6 +264,7 @@ void
 EPBackend::init()
 {
     SimObject::init();
+    registerExitCallback([this] { printOuterOrderState(true); });
 
     if (!_metaRnf) {
         _metaRnf = MetaRNFController::getInstance(_nodeId, 0);
@@ -266,6 +308,7 @@ EPBackend::wakeup()
         if (adapter && adapter->port())
             adapter->wakeup();
     }
+    serviceOuterOrder();
 }
 
 int
@@ -274,8 +317,9 @@ EPBackend::requestHAPermission(uint64_t linePa, HAOperation operation,
                                  uint64_t byteMask, const uint8_t *writeData,
                                  int dstNode,
                                 int dstSocket, uint64_t &ioReqId,
-                                UBHAPermissionRespBody &outResp,
-                                int sourceSocket)
+                                 UBHAPermissionRespBody &outResp,
+                                 int sourceSocket, bool fullLineValid,
+                                 const cc::order::Stamp &order)
 {
     UBAdapter *adapter = getUBAdapter(sourceSocket);
     if (!adapter)
@@ -283,7 +327,7 @@ EPBackend::requestHAPermission(uint64_t linePa, HAOperation operation,
     return adapter->sendHAPermissionReq(
         linePa, operation, permissionEpoch, byteMask, writeData,
         dstNode, dstSocket,
-        ioReqId, outResp);
+        ioReqId, outResp, fullLineValid, order);
 }
 
 bool
@@ -340,21 +384,13 @@ EPBackend::recordHAInstall(uint64_t localLinePa, HAOperation operation,
     fatal_if(sourceSocket < 0 || sourceSocket >= _numSockets,
              "EPBackend node_id=%d: invalid HA install socket=%d PA=0x%lx",
              _nodeId, sourceSocket, localLinePa);
-    // Home tracks participants by node and excludes the entire requesting
-    // node from its write invalidations. HA stores install the granted line
-    // without a local CleanUnique (which would recurse into the outstanding
-    // Home transaction). Retire sibling-socket copies at publication instead,
-    // before InstallAck lets Home service another request. Keep the writer's
-    // freshly installed cache line and the node-wide residency intact.
+    // Private copies were revoked before the architectural store callback.
+    // Only endpoint metadata remains to be retired at InstallAck.
     if (operation == HAOperation::Write) {
         for (int socket = 0;
              socket < static_cast<int>(_haDataCachesBySocket.size()); ++socket) {
             if (socket == sourceSocket)
                 continue;
-            for (CacheMemory *cache : _haDataCachesBySocket[socket]) {
-                if (cache->isTagPresent(localLinePa))
-                    cache->deallocate(localLinePa);
-            }
             _haRequesterLines.erase({socket, localLinePa});
         }
     }
@@ -374,6 +410,56 @@ EPBackend::recordHAInstall(uint64_t localLinePa, HAOperation operation,
     // read or write). Record node residency so a later owner recall is served
     // by the real cache hierarchy instead of short-circuiting to no-data.
     _haNodeResident.insert(localLinePa);
+}
+
+bool
+EPBackend::haBaseReadPending(Addr localLinePa) const
+{
+    if (!_haEndpointEnabled)
+        return false;
+    for (const auto &item : _haRemoteMisses)
+        if (std::get<0>(item.first) == localLinePa &&
+            item.second.reqId && !item.second.awaitingInstall)
+            return true;
+    return false;
+}
+
+bool
+EPBackend::prepareHAWritePublication(Addr localLinePa, CacheMemory *writer)
+{
+    fatal_if(!_haEndpointEnabled || !writer,
+             "HA publication requires an HA writer cache");
+    // Block new CPU requests while already admitted local hits drain. Do not
+    // release an entry owned by a live SLICC TBE, and never wait on the writer.
+    _haInvalidationPending.insert(localLinePa);
+    for (const auto &caches : _haDataCachesBySocket)
+        for (CacheMemory *cache : caches) {
+            if (cache == writer)
+                continue;
+            auto *entry = cache->lookup(localLinePa);
+            if (entry && entry->getPermission() == AccessPermission_Busy)
+                return false;
+        }
+    for (const auto &caches : _haDataCachesBySocket)
+        for (CacheMemory *cache : caches) {
+            if (cache != writer && cache->isTagPresent(localLinePa))
+                cache->deallocate(localLinePa);
+        }
+    for (auto *seq : _atomicSequencers)
+        if (seq->getDataCache() != writer)
+            seq->seInvalidateReservation(localLinePa);
+    _haInvalidationPending.erase(localLinePa);
+    return true;
+}
+
+bool
+EPBackend::sendDrainArrive(uint32_t mask, uint32_t seq, int sourceSocket)
+{
+    UBAdapter *adapter = getUBAdapter(sourceSocket);
+    if (!adapter)
+        return false;
+    adapter->sendDrainArrive(mask, seq, sourceSocket);
+    return true;
 }
 
 void
@@ -419,7 +505,7 @@ EPBackend::observeHAHomeFinal(Addr localLinePa, int homeSocket, bool present)
 }
 
 void
-EPBackend::invalidateHADataCaches(uint64_t localLinePa)
+EPBackend::invalidateHADataCaches(uint64_t localLinePa,std::function<void()> completion)
 {
     // HA-only helper. HA residency (`_haNodeResident`) is tracked per node,
     // but the real data caches are registered per socket. A node-wide recall
@@ -428,12 +514,35 @@ EPBackend::invalidateHADataCaches(uint64_t localLinePa)
     // otherwise a sibling socket keeps a stale copy and later local reads
     // observe old data (exposed on dual-socket nodes). No HA data cache is
     // registered outside the HA endpoint profile, so an empty table is a no-op.
+    _haInvalidationPending.insert(localLinePa);
+    bool debugHadCopy=false;
+    for(const auto &caches:_haDataCachesBySocket) for(CacheMemory *cache:caches)
+        debugHadCopy |= cache->isTagPresent(localLinePa);
+    // The HN proxy can be absent while a CPU-local LoadHit still owns its
+    // CacheEntry/TBE. Never free that entry from an external callback: stop
+    // new same-line demand and let the current local transaction publish first.
+    for(const auto &caches:_haDataCachesBySocket) for(CacheMemory *cache:caches) {
+        auto *entry=cache->lookup(localLinePa);
+        if(entry && entry->getPermission()==AccessPermission_Busy) {
+            auto *retry=new EventFunctionWrapper([this,localLinePa,completion] {
+                invalidateHADataCaches(localLinePa,completion);
+            },"HA cache invalidation drain",true);
+            schedule(retry,curTick()+1000);
+            return;
+        }
+    }
     for (const auto &caches : _haDataCachesBySocket) {
         for (CacheMemory *cache : caches) {
             if (cache->isTagPresent(localLinePa))
                 cache->deallocate(localLinePa);
         }
     }
+    for(auto *seq:_atomicSequencers) {
+        seq->traceLLSCControl(localLinePa,0,"ha_cache_invalidate",0,_nodeId,0,debugHadCopy,curTick(),curTick());
+        seq->seInvalidateReservation(localLinePa);
+    }
+    _haInvalidationPending.erase(localLinePa);
+    if(completion) completion();
 }
 
 bool
@@ -580,9 +689,8 @@ EPBackend::handleHAPresenceProbeRequest(const CoherenceMessage &request,
             _epRnfCtrl->startCleanUnique(
                 localPa, [this, targetSocket, localPa,
                           complete = std::move(complete)](bool ok) mutable {
-                    if (ok)
-                        invalidateHADataCaches(localPa);
-                    complete(ok);
+                    if(ok) invalidateHADataCaches(localPa,[complete]{ complete(true); });
+                    else complete(false);
                 }, targetSocket);
         }
     } else {
@@ -724,8 +832,8 @@ EPBackend::handleRemoteMiss(uint64_t line_pa, int neededPerm, bool writeIntent,
 
 int
 EPBackend::handleRemoteMiss(uint64_t line_pa, int neededPerm, bool writeIntent,
-                             int ingressSocket,
-                             int& outHomeNode)
+                              int ingressSocket,
+                              int& outHomeNode, const cc::order::Stamp &order)
 {
     DPRINTF(RubyCHIGeneric,
             "EPBackend node_id=%d: handleRemoteMiss PA=0x%lx "
@@ -868,7 +976,7 @@ EPBackend::handleRemoteMiss(uint64_t line_pa, int neededPerm, bool writeIntent,
         const int status = requestHAPermission(
             ctx.homePa, ctx.operation, ctx.permissionEpoch, 0, nullptr,
             ctx.homeNode, ctx.homeSocket, ctx.reqId, response,
-            ctx.sourceSocket);
+            ctx.sourceSocket, false, order);
         if (status == -2)
             return -2;
         if (status < 0)
@@ -961,7 +1069,7 @@ EPBackend::handleRemoteMiss(uint64_t line_pa, int neededPerm, bool writeIntent,
             }
         }
         if (pgt != _pendingGrantTxns.end() && pgt->second.valid) {
-            PendingGrantTxn &txn = pgt->second;
+            const PendingGrantTxn txn = pgt->second;
             const bool sameSource = txn.sourceAdapter == adapterIdx;
             if (_losslessOneWayClearEnabled && txn.clearQueued)
                 return -2;
@@ -1098,6 +1206,7 @@ EPBackend::handleRemoteMiss(uint64_t line_pa, int neededPerm, bool writeIntent,
 
     if (pendingRead == _pendingReadTxns.end()) {
         PendingReadTxn txn;
+        txn.order = order;
         txn.homePa = homePa;
         txn.localLinePa = line_pa;
         txn.homeNode = homeNode;
@@ -1177,7 +1286,8 @@ EPBackend::handleRemoteMiss(uint64_t line_pa, int neededPerm, bool writeIntent,
         &recallNeeded, &recallOwnerNode,
         &dataSource, &authEpoch, &grantEpoch,
         &pendingInvCount, &pendingInvMask, &committedEpoch,
-        &routedGrantData, &routedGrantDataValid);
+        &routedGrantData, &routedGrantDataValid,
+        _pendingReadTxns.at(homePa).order);
 
     // Port async path: -2 means response pending, callers will retry
     if (grantInt == -2) return -2;
@@ -1404,7 +1514,21 @@ EPBackend::handleRemoteMiss(uint64_t line_pa, int neededPerm, bool writeIntent,
     }
 
     int clearRet = sendClear(homePa, homeNode, grantEnv.epoch, grantEnv.reqId,
-                             adapterIdx);
+                              adapterIdx);
+    // TEST-ONLY op=8: let this relaxed read install its REAL returned data while
+    // its REAL Clear responsibility remains live. This exposes the predecessor
+    // to fence BEGIN without an O3 load->Clear->BEGIN cycle. Never enabled for
+    // production, acquire reads, or without the explicitly armed control page.
+    if (clearRet == -2 && testOnlyAsyncClear(cc::order::Child{
+            cc::order::ChildKind::Grant, uint16_t(homeNode), uint16_t(homeSocket),
+            uint16_t(adapterIdx), grantEnv.reqId})) {
+        auto &txn = _pendingGrantTxns.at(homePa);
+        txn.testOnlyAsync = true;
+        txn.asyncOrder = outerChildStamp(cc::order::Child{
+            cc::order::ChildKind::Grant, uint16_t(homeNode), uint16_t(homeSocket),
+            uint16_t(adapterIdx), grantEnv.reqId});
+        return static_cast<int>(result);
+    }
     if (clearRet == -2) return -2;
     if (clearRet <= 0)
         return -1;
@@ -1516,8 +1640,8 @@ EPBackend::notifyOneWayClearHandedOff(
 
 int
 EPBackend::handleRemoteDemandMiss(uint64_t line_pa, int neededPerm,
-                                  bool writeIntent, int ingressSocket,
-                                  int& outHomeNode)
+                                   bool writeIntent, int ingressSocket,
+                                   int& outHomeNode, const cc::order::Stamp &order)
 {
     // HA mode must enter handleRemoteMiss without mutating legacy requester
     // state; that function branches to HAPermissionReq before all legacy work.
@@ -1545,7 +1669,7 @@ EPBackend::handleRemoteDemandMiss(uint64_t line_pa, int neededPerm,
         }
     }
     return handleRemoteMiss(line_pa, neededPerm, writeIntent,
-                            ingressSocket, outHomeNode);
+                            ingressSocket, outHomeNode, order);
 }
 
 void
@@ -1890,6 +2014,9 @@ EPBackend::handleRecallRequest(const OuterRecallMsg &recallMsg)
 
     const Addr observedPa = recallMsg.ownerLocalPa != 0
         ? recallMsg.ownerLocalPa : recallMsg.linePa;
+    traceLLSCControl(recallMsg.isReadRequest ? "recall_shared":"recall_unique",recallMsg.reqId,
+        recallMsg.linePa,observedPa,recallMsg.sourceSocket,
+        _haEndpointEnabled ? _haNodeResident.count(observedPa) : inspectRequesterState(observedPa).valid);
     if (_haEndpointEnabled && !_haNodeResident.count(observedPa)) {
         // A lease can outlive the last physical copy. HN final I is a coherent
         // negative observation after dirty persistence; never substitute L1
@@ -1977,6 +2104,14 @@ EPBackend::handleRecallRequest(const OuterRecallMsg &recallMsg)
     // Capture recallMsg fields for the async callback
     OuterRecallMsg capturedMsg = recallMsg;
     if (recallMsg.isReadRequest) {
+        // HA's private L1 can retain a local line after the HN lost its proxy
+        // directory entry. A real owner-downgrade control still clears that
+        // line's exclusive monitor, before returning the recall response.
+        // A dependent base-read probe is part of the local SC's own unique
+        // acquisition, not an intervening write. Real upstream snoops still
+        // invalidate their targets' monitors through the CHI controller.
+        if(_haEndpointEnabled && !haBaseReadPending(ownerLocalPa)) for(auto *seq:_atomicSequencers)
+            seq->seInvalidateReservation(ownerLocalPa);
         // Read recall: ReadShared to downgrade owner to R_S
         if (_verboseLog) {
         DPRINTF(RubyEP, "[RECALL-DIAG] node=%d initiating ReadShared recall PA=0x%lx\n",
@@ -2083,7 +2218,6 @@ EPBackend::handleRecallRequest(const OuterRecallMsg &recallMsg)
                 // proxy scrubs the TBE, but the L1 line may survive; deallocate
                 // it and retire the HA residency/probe metadata.
                 if (_haEndpointEnabled) {
-                    invalidateHADataCaches(ownerLocalPa);
                     _haNodeResident.erase(ownerLocalPa);
                     for (int socket = 0; socket < _numSockets; ++socket)
                         _haRequesterLines.erase({socket, ownerLocalPa});
@@ -2148,7 +2282,9 @@ EPBackend::handleRecallRequest(const OuterRecallMsg &recallMsg)
                         }
                     }
                 }
-                completeRecallResponse(ownerLocalPa, resp);
+                if(_haEndpointEnabled) invalidateHADataCaches(ownerLocalPa,
+                    [this,ownerLocalPa,resp]{ completeRecallResponse(ownerLocalPa,resp); });
+                else completeRecallResponse(ownerLocalPa, resp);
             });
     }
 
@@ -2196,6 +2332,11 @@ EPBackend::completeRecallResponse(uint64_t localPa,
 bool
 EPBackend::sendRecallResponse(const OuterRecallResponse &response)
 {
+    for(const char *kind:{"recall_shared","recall_unique"}) {
+        auto i=_llscControls.find({kind,response.reqId,response.linePa});
+        if(i!=_llscControls.end()) traceLLSCControl(kind,response.reqId,response.linePa,
+            i->second.localPa,i->second.socket,i->second.hadCopy,true);
+    }
     if (_verboseLog) {
     DPRINTF(RubyEP, "[RECALL-RESP] node=%d PA=0x%lx homeNode=%d dataReturned=%d\n",
             _nodeId, response.linePa, response.homeNode, response.dataReturned);
@@ -2491,6 +2632,72 @@ EPBackend::handleWritebackWithMeta(uint64_t line_pa, bool keepAsClean,
     return wbPending ? -2 : (ok ? 1 : 0);
 }
 
+bool
+EPBackend::enqueueStoreCommit(uint64_t homePa, int homeNode, int homeSocket,
+                              int sourceSocket, uint64_t commitId)
+{
+    fatal_if((homePa & 63) || !commitId,
+             "EPBackend: invalid store queue address/identity");
+    if (!canEnqueueStoreCommit(homePa, homeNode, homeSocket)) {
+        ++_storeQueueRejected;
+        inform("[STORE-ORDER] event=reject node=%d home=%d socket=%d pa=%#lx "
+               "source=%d id=%lu depth=%zu rejected=%lu\n", _nodeId, homeNode,
+               homeSocket, homePa, sourceSocket, commitId, _storeQueueDepth,
+               _storeQueueRejected);
+        return false;
+    }
+    auto &queue = _storeCommitQueues[{homeNode, homeSocket, homePa}];
+    const StoreIdentity identity{sourceSocket, commitId};
+    fatal_if(std::find(queue.begin(), queue.end(), identity) != queue.end(),
+             "EPBackend: duplicate store queue registration id=%lu", commitId);
+    queue.push_back(identity);
+    ++_storeQueueDepth;
+    _storeQueueHighWater = std::max(_storeQueueHighWater, _storeQueueDepth);
+    DPRINTF(RubyEP, "[STORE-ORDER] event=enqueue node=%d home=%d socket=%d "
+            "pa=%#lx source=%d id=%lu depth=%lu\n", _nodeId, homeNode,
+            homeSocket, homePa, sourceSocket, commitId, queue.size());
+    return true;
+}
+
+bool
+EPBackend::canEnqueueStoreCommit(uint64_t homePa, int homeNode,
+                                 int homeSocket) const
+{
+    const auto i = _storeCommitQueues.find({homeNode, homeSocket, homePa});
+    return _storeQueueDepth < _storeQueueTotalCapacity &&
+        (i == _storeCommitQueues.end() || i->second.size() < _storeQueueCapacity);
+}
+
+bool
+EPBackend::storeCommitIsHead(uint64_t homePa, int homeNode, int homeSocket,
+                             int sourceSocket, uint64_t commitId) const
+{
+    const auto it = _storeCommitQueues.find({homeNode, homeSocket, homePa});
+    fatal_if(it == _storeCommitQueues.end(),
+             "EPBackend: unregistered store commit id=%lu", commitId);
+    return it->second.front() == StoreIdentity(sourceSocket, commitId);
+}
+
+void
+EPBackend::completeStoreCommit(uint64_t homePa, int homeNode, int homeSocket,
+                               int sourceSocket, uint64_t commitId)
+{
+    fatal_if(!storeCommitIsHead(homePa, homeNode, homeSocket,
+                                sourceSocket, commitId),
+             "EPBackend: out-of-order store completion id=%lu", commitId);
+    auto it = _storeCommitQueues.find({homeNode, homeSocket, homePa});
+    it->second.pop_front();
+    --_storeQueueDepth;
+    finishOuterChild(cc::order::Child{cc::order::ChildKind::StoreCommit,
+        static_cast<uint16_t>(homeNode), static_cast<uint16_t>(homeSocket),
+        static_cast<uint16_t>(sourceSocket), commitId});
+    DPRINTF(RubyEP, "[STORE-ORDER] event=complete node=%d home=%d socket=%d "
+            "pa=%#lx source=%d id=%lu depth=%lu\n", _nodeId, homeNode,
+            homeSocket, homePa, sourceSocket, commitId, it->second.size());
+    if (it->second.empty())
+        _storeCommitQueues.erase(it);
+}
+
 int
 EPBackend::commitStore(uint64_t homePa, int requesterNode,
                        uint64_t permissionEpoch, uint64_t commitId,
@@ -2511,6 +2718,9 @@ EPBackend::commitStore(uint64_t homePa, int requesterNode,
              "EPBackend node_id=%d: StoreCommit retry identity changed "
              "wire=%lu commit=%lu", _nodeId, ioWritebackReqId, commitId);
     ioWritebackReqId = commitId;
+    if (!storeCommitIsHead(homePa, homeNode, homeSocket,
+                           sourceSocket, commitId))
+        return -2;
     return adapter->sendWritebackReq(
         homePa, requesterNode, permissionEpoch, UBWritebackKind::StoreCommit,
         UBWriteDisposition::MemoryOnly, byteMask, homeNode, homeSocket, data,
@@ -2800,6 +3010,7 @@ EPBackend::handleInvalidationRequest(const OuterInvalidateMsg &invMsg)
         return true;
     }
 
+    traceLLSCControl("invalidate",invMsg.reqId,invMsg.linePa,lookupPa,invMsg.sourceSocket,hadLocalCopy);
     // [DIAG] dense state dump at the invalidation decision point (diagnostic
     // only; no behaviour change). Captures the exact local state that decides
     // whether we immediate-ack (no local copy) or take the CleanUnique barrier.
@@ -2847,7 +3058,6 @@ EPBackend::handleInvalidationRequest(const OuterInvalidateMsg &invMsg)
                 // UBCC keeps its own invalidation bookkeeping and never
                 // registers HA data caches, so it must not enter here.
                 if (_haEndpointEnabled) {
-                    invalidateHADataCaches(capturedMsg.sharerLocalPa);
                     _haNodeResident.erase(capturedMsg.sharerLocalPa);
                     for (int socket = 0; socket < _numSockets; ++socket)
                         _haRequesterLines.erase(
@@ -2860,8 +3070,12 @@ EPBackend::handleInvalidationRequest(const OuterInvalidateMsg &invMsg)
                 ack.sourceSocket = capturedMsg.sourceSocket;
                 ack.epoch = capturedMsg.epoch;
                 ack.reqId = capturedMsg.reqId;
-                _pendingInvalidations.at(invKey).complete = true;
-                if (sendInvalidationAck(ack)) _pendingInvalidations.erase(invKey);
+                auto complete=[this,invKey,ack] {
+                    _pendingInvalidations.at(invKey).complete = true;
+                    if(sendInvalidationAck(ack)) _pendingInvalidations.erase(invKey);
+                };
+                if(_haEndpointEnabled) invalidateHADataCaches(capturedMsg.sharerLocalPa,complete);
+                else complete();
             }, capturedMsg.sourceSocket);
         return true;
     } else {
@@ -2875,6 +3089,9 @@ EPBackend::handleInvalidationRequest(const OuterInvalidateMsg &invMsg)
 bool
 EPBackend::sendInvalidationAck(const OuterInvalidationAck &ack)
 {
+    auto debug=_llscControls.find({"invalidate",ack.reqId,ack.linePa});
+    if(debug!=_llscControls.end()) traceLLSCControl("invalidate",ack.reqId,ack.linePa,
+        debug->second.localPa,debug->second.socket,debug->second.hadCopy,true);
     DPRINTF(RubyEP,
             "EPBackend node_id=%d: sendInvalidationAck "
             "PA=0x%lx ackNode=%d homeNode=%d epoch=%lu reqId=%lu\n",
@@ -2913,7 +3130,8 @@ EPBackend::notifyLocalWriteUpgrade(uint64_t line_pa, int homeNode,
                                      uint64_t &outEpoch, uint64_t &outReqId,
                                      bool *outRejected, bool *outNotSharer,
                                      bool *outDeferred,
-                                     bool forceResend)
+                                     bool forceResend,
+                                     const cc::order::Stamp &order)
 {
     if (outRejected) *outRejected = false;
     if (outNotSharer) *outNotSharer = false;
@@ -3021,7 +3239,7 @@ EPBackend::notifyLocalWriteUpgrade(uint64_t line_pa, int homeNode,
         desiredPerm, static_cast<int>(cause),
         &upgradeTargetMask, &committedEpoch, homeNode, homeSocket,
         checkOnly /*checkOnly: don't re-send an in-flight upgrade*/,
-        forceResend /*forceWire: bypass stale accepted-pending response*/);
+        forceResend /*forceWire: bypass stale accepted-pending response*/, order);
     if (upgradeRet == -2) {
         DPRINTF(RubyEP,
                      "[EP-UPGRADE-PENDING] node=%d pa=0x%lx home=%d epoch=%lu reqId=%lu\n",
@@ -3208,10 +3426,10 @@ EPBackend::sendUpgradeDone(uint64_t line_pa, int homeNode, int sourceSocket,
     doneAck.dstNode = _nodeId;
     doneAck.epoch = epoch;
     doneAck.reqId = reqId;
-    doneAck.accepted = accepted || donePending;
+    doneAck.accepted = accepted;
     _lastUpgradeDoneAck = doneAck;
 
-    return accepted || donePending;
+    return accepted;
 }
 
 // ---- v4: Clear / ClearAck (§3.5) ----
@@ -3524,6 +3742,1421 @@ EPBackend::handleQueryLineMetaResp(const CoherenceMessage &msg)
     // If found=false or owner/epoch inconsistency, do NOT silently discard
     // dirty data — the caller (processPendingWritebacks) will fabricate a
     // best-effort epoch rather than dropping the line. See handleWriteback.
+}
+
+bool
+EPBackend::submitOuterAtomic(uint64_t localPa,int sourceSocket,UBAtomicReqBody desc,
+                              std::function<void(const UBAtomicRespBody&)> completion,
+                              const cc::order::Stamp &order)
+{
+    const uint64_t line=localPa & ~63ULL;
+    int view=_nodeId;
+    if(!_addrMap.isDsm(view,line)) view=_addrMap.srcNodeId(line);
+    if(view<0 || view>=_addrMap.numNodes() || !_addrMap.isDsm(view,line)) return false;
+    const int home=_addrMap.homeNode(view,line);
+    const int socket=_addrMap.homeSocket(view,line);
+    const auto homePa=_addrMap.buildDsmPA(home,home,_addrMap.dsmOffset(line),socket);
+    auto *adapter=getUBAdapter(sourceSocket);
+    desc.offset=localPa & 63;
+    return adapter && adapter->sendAtomicReq(line,homePa,home,socket,desc,
+        [this,line,completion,order,desc](const UBAtomicRespBody &result) {
+            // No installation and no local RMW: only the old register value returns.
+            _requesterLines.erase(line);
+            for(int s=0;s<_numSockets;++s) _haRequesterLines.erase({s,line});
+            if (order.seq) {
+                const auto effective = desc.op == AtomicOp::CompareExchange &&
+                    !result.success ? desc.failureOrder : desc.order;
+                refineOuterAtomic(order.stream, order.seq, result.didWrite,
+                    effective == AtomicOrder::Acquire || effective == AtomicOrder::AcqRel ||
+                        effective == AtomicOrder::SeqCst,
+                    effective == AtomicOrder::Release || effective == AtomicOrder::AcqRel ||
+                        effective == AtomicOrder::SeqCst);
+            }
+            completion(result);
+            if (order.seq) notifyOuterAccessPublished(order.stream, order.seq);
+        }, order);
+}
+
+void EPBackend::traceLLSCControl(const char *kind, uint64_t reqId, Addr homePa,
+    Addr localPa, int socket, bool hadCopy, bool done)
+{
+    const char *enabled=std::getenv("EP_SE_PRIMITIVES");
+    if(!enabled || std::string(enabled)!="1" || (localPa & 0x7ffffff)!=0x40000) return;
+    const auto key=std::make_tuple(std::string(kind),reqId,homePa);
+    if(!done && _llscControls.count(key)) return;
+    if(!done) _llscControls.emplace(key,LLSCControlDebug{curTick(),hadCopy,localPa,socket});
+    auto i=_llscControls.find(key);
+    if(i==_llscControls.end()) return;
+    for(auto *seq:_atomicSequencers) seq->traceLLSCControl(localPa,homePa,kind,reqId,
+        _addrMap.srcNodeId(homePa),socket,hadCopy,i->second.begin,done ? curTick():0);
+    if(done) _llscControls.erase(i);
+}
+
+void EPBackend::registerAtomicSequencer(Sequencer *seq)
+{
+    if(std::find(_atomicSequencers.begin(),_atomicSequencers.end(),seq)==_atomicSequencers.end())
+        _atomicSequencers.push_back(seq);
+}
+
+void EPBackend::releaseOuterReservation(uint64_t localPa,int sourceSocket,
+    UBReservationReleaseBody release, std::function<void()> completion)
+{
+    const uint64_t line=localPa & ~63ULL;
+    int view=_nodeId;
+    if(!_addrMap.isDsm(view,line)) view=_addrMap.srcNodeId(line);
+    if(view<0 || view>=_addrMap.numNodes() || !_addrMap.isDsm(view,line)) {
+        if (completion) completion();
+        return;
+    }
+    const int home=_addrMap.homeNode(view,line), socket=_addrMap.homeSocket(view,line);
+    const auto homePa=_addrMap.buildDsmPA(home,home,_addrMap.dsmOffset(line),socket);
+    auto *adapter = getUBAdapter(sourceSocket);
+    fatal_if(!adapter, "Reservation release has no source adapter");
+    adapter->releaseReservation(line,homePa,home,socket,release,
+                                 std::move(completion));
+}
+
+bool
+EPBackend::outerOrderCanAccept(const cc::order::Access &a) const
+{
+    for (auto *adapter : _ubAdapters)
+        if (adapter && adapter->orderInjectionPending()) return false;
+    if (!_outerOrderEnabled) return true;
+    for (const auto &s : _outerOrder.streams())
+        if (s.first.session == a.stream.session && s.first.cpu == a.stream.cpu &&
+            s.first.context == a.stream.context &&
+            s.first.generation < a.stream.generation && !outerOrderDrained(s.first))
+            return false;
+    if (!outerArchStoreCanAccept(a)) {
+        ++_storeQueueRejected;
+        if (cc::testonly::enabled() && (_orderInjectionArgument & 0x100) &&
+            injectionAccess(a) && (a.address & 0x7ffffc0ULL) == 0x280000)
+            _queueCapacityRejected = true;
+        if (_archRejected.size() < _storeQueueTotalCapacity)
+            _archRejected.insert({a.stream, a.seq, a.address});
+        return false;
+    }
+    const auto &streams = _outerOrder.streams();
+    if (!streams.count(a.stream)) {
+        for (const auto &s : streams)
+            if (s.first.session == a.stream.session && s.first.cpu == a.stream.cpu &&
+                s.first.context == a.stream.context &&
+                s.first.generation < a.stream.generation && outerOrderDrained(s.first))
+                return a.seq <= 1;
+    }
+    return _outerOrder.canAccept(normalizeOuterAccess(a));
+}
+
+bool
+EPBackend::outerArchStoreCanAccept(const cc::order::Access &a) const
+{
+    if (!a.store || a.seq) return true;
+    const int home = isDsmAddrCrossNode(a.address) ? homeNodeCrossNode(a.address) : _nodeId;
+    int socket = _addrMap.homeSocket(_nodeId, a.address);
+    if (socket < 0) socket = 0;
+    const auto line = isDsmAddrCrossNode(a.address) ?
+        _addrMap.dsmOffset(a.address) & ~63ULL : a.address & ~63ULL;
+    const auto q = _archStoreQueues.find({home, socket, line});
+    return _archStoreDepth < _storeQueueTotalCapacity &&
+        (q == _archStoreQueues.end() || q->second.size() < _storeQueueCapacity);
+}
+
+int
+EPBackend::armTestOnlyOrderDelivery(int context, int cpu, uint64_t round,
+                                   uint64_t observer)
+{
+    // TEST-ONLY primitive: correctness tests only; MUST NOT be used by
+    // production application workloads. Also gate here, not just at the SVC.
+    if (!cc::testonly::enabled()) return -95;
+    const char *tc = std::getenv("EP_ORDER_TC");
+    if (!tc || std::string(tc) != "260") return -95;
+    for (const auto &instance : _backendInstances) {
+        auto *b = instance.second;
+        if (!b->_outerOrderEnabled || !b->_orderObservations ||
+            !b->_injectionActive || b->_injectionFailed ||
+            b->_orderInjectionRound != round || b->_orderInjectionArgument > 4 ||
+            b->_injectionStream.cpu != uint32_t(cpu) ||
+            b->_injectionStream.context != uint32_t(context)) continue;
+        if (observer >= uint64_t(b->_addrMap.numNodes() * 4) ||
+            observer == uint64_t(b->_nodeId * 4 + cpu)) return -22;
+        if (!b->_testDelivery) b->_testDelivery = cc::testonly::mapDelivery(
+            std::getenv("E2E_IPC_DIR"), b->_orderSession, b->_addrMap.numNodes());
+        if (!b->_testDelivery) return -95;
+        auto &d = b->_testDelivery[b->_nodeId * 4 + cpu];
+        cc::testonly::store(d.epoch, 0);
+        d = cc::testonly::Delivery{};
+        cc::testonly::store(d.observer, observer);
+        cc::testonly::store(d.epoch, b->_injectionEpoch);
+        inform("[ORDER-DELIVERY] phase=ARM testOnly=1 epoch=%lu observer=%lu round=%lu tick=%lu\n",
+               b->_injectionEpoch, observer, round, curTick());
+        return 0;
+    }
+    return -95;
+}
+
+bool
+EPBackend::testOnlyOrderDeliveryArmed(int context, int cpu)
+{
+    if (!cc::testonly::enabled()) return false;
+    for (const auto &instance : _backendInstances) {
+        const auto *b = instance.second;
+        if (b->_testDelivery && b->_injectionActive &&
+            b->_injectionStream.context == uint32_t(context) &&
+            b->_injectionStream.cpu == uint32_t(cpu) &&
+            cc::testonly::load(b->_testDelivery[b->_nodeId * 4 + cpu].epoch) == b->_injectionEpoch)
+            return true;
+    }
+    return false;
+}
+
+bool
+EPBackend::testOnlyAsyncClear(const cc::order::Child &child) const
+{
+    if (!cc::testonly::enabled() || !_testDelivery || !_injectionActive ||
+        (_orderInjectionArgument != 3 && _orderInjectionArgument != 4)) return false;
+    const auto i = _orderChildren.find(child);
+    if (i == _orderChildren.end()) return false;
+    const auto *e = _outerOrder.find(i->second.stream, i->second.seq);
+    return e && e->access.load && !e->access.acquire && injectionAccess(e->access) &&
+        cc::testonly::load(_testDelivery[_nodeId * 4 + i->second.stream.cpu].epoch) == _injectionEpoch;
+}
+
+void
+EPBackend::finishTestOnlyAsyncClear(const CoherenceMessage &request)
+{
+    if (!cc::testonly::enabled() || !_testDelivery) return;
+    const auto &h = request.h;
+    auto i = _pendingGrantTxns.find(h.homeLinePa);
+    if (i == _pendingGrantTxns.end()) return; // terminal receipt, not another owner
+    const auto &txn = i->second;
+    fatal_if(!txn.valid || !txn.testOnlyAsync || txn.reqId != h.reqId ||
+        txn.linePa != h.homeLinePa || txn.baseEpoch != h.epoch ||
+        txn.homeNode != h.dstNode || txn.sourceAdapter != h.srcSocket ||
+        h.srcNode != _nodeId || h.homeNode != h.dstNode || h.homeSocket != h.dstSocket ||
+        _addrMap.homeSocket(_nodeId, txn.localLinePa) != h.dstSocket ||
+        !cc::order::sameStamp(txn.asyncOrder, h.order),
+        "TEST-ONLY async Clear cleanup lacks exact registered ownership");
+    const auto localPa = i->second.localLinePa;
+    _pendingGrantTxns.erase(i);
+    if (_epRnfCtrl) {
+        _epRnfCtrl->setOuterTxnPending(localPa, false);
+        _epRnfCtrl->signalOuterTxnComplete(localPa);
+    }
+}
+
+bool
+EPBackend::testDeliveryHold(const cc::order::Stream &s, uint64_t seq)
+{
+    if (!cc::testonly::enabled() || !_testDelivery) return false;
+    auto &d = _testDelivery[_nodeId * 4 + s.cpu];
+    if (cc::testonly::load(d.epoch) != _injectionEpoch) return false;
+    // Host scheduling speed is not protocol failure evidence. The watchdog
+    // owns liveness; release needs the actual cut and observer completion.
+    cc::testonly::store(d.arrived, 1);
+    auto &start = _testPublicationStart[{s, seq}];
+    const auto observer = cc::testonly::load(d.observer);
+    const auto count = __atomic_load_n(&_orderObservations[observer * 2 + 1], __ATOMIC_ACQUIRE);
+    if (!cc::testonly::ready(d, _injectionEpoch, s.generation, seq, curTick(), start, count)) {
+        auto *event = new EventFunctionWrapper([this, s, seq] {
+            notifyOuterAccessPublished(s, seq);
+        }, "TEST-ONLY publication delivery rendezvous", true);
+        schedule(event, curTick() + 100000);
+        return true;
+    }
+    cc::testonly::store(d.targetGeneration, s.generation);
+    cc::testonly::store(d.targetSeq, seq);
+    cc::testonly::store(d.delay, curTick() - start);
+    cc::testonly::store(d.released, 1);
+    cc::testonly::store(d.consumed, 1);
+    return false;
+}
+
+int
+EPBackend::armOuterOrderInjection(int context, int cpu, uint64_t round,
+                                  uint64_t argument)
+{
+    for (const auto &instance : _backendInstances) {
+        auto *backend = instance.second;
+        if (!backend->_outerOrderEnabled) continue;
+        const cc::order::Stream *stream = nullptr;
+        for (const auto &s : backend->_outerOrder.streams()) {
+            if (s.first.context == static_cast<uint32_t>(context) &&
+                s.first.cpu == static_cast<uint32_t>(cpu) &&
+                (!stream || s.first.generation > stream->generation)) stream = &s.first;
+        }
+        if (!stream) continue;
+        for (auto *adapter : backend->_ubAdapters)
+            if (adapter && adapter->orderInjectionPending()) return -16; // EBUSY
+        const bool queue = argument & 0x100;
+        if ((!queue && (argument < 1 || argument > 4)) ||
+            (queue && ((argument & ~0x133ULL) || ((argument >> 4) & 3) > 2 ||
+                       (argument & 3) == 3))) return -22;
+        if (queue && (backend->_storeQueueDepth || backend->_archStoreDepth)) return -16;
+        auto *adapter = backend->getUBAdapter(0);
+        if (!adapter) return -95;
+        if (queue) {
+            if (!cc::testonly::enabled()) return -95;
+            fatal_if(backend->_heldStoreDelivery.deliver || !backend->_storeDataArrivals.empty() ||
+                     !backend->_queueAckPublications.empty(),
+                     "TEST-ONLY data ingress not drained");
+            if (backend->_orderInjectionArgument & 0x100)
+                backend->printOuterQueueSummary();
+            backend->_storeQueueCapacity = argument & 3 ? argument & 3 : 64;
+            backend->_storeQueueHighWater = backend->_storeQueueDepth;
+            backend->_archStoreHighWater = 0;
+            backend->_storeQueueRejected = 0;
+            backend->_queueCapacityRejected = false;
+            backend->_storeQueueRetried = 0;
+            backend->_queueDataReordered = backend->_queueAckLost =
+                backend->_queueAckDuplicated = 0;
+            backend->_queueLateClearTicks = 0;
+            backend->_queueIndependentProgress = 0;
+            backend->_archRejected.clear();
+            backend->_orderDataDelaysRemaining = 1;
+            backend->_orderPublicationDelaysRemaining = 1;
+        }
+        backend->_orderInjectionRound = round;
+        backend->_orderInjectionArgument = argument;
+        backend->_injectionStream = *stream;
+        backend->_injectionEpoch = ((argument & 0x1ff) << 32) | (round + 1);
+        backend->_injectionActive = true;
+        backend->_injectionFailed = false;
+        adapter->setFenceFailure([backend] { backend->_injectionFailed = true; });
+        UBOuterFenceReqBody body;
+        body.fence.stream = *stream; body.fence.cut = round;
+        body.acceptedCount = argument;
+        body.retireThrough = backend->_injectionEpoch;
+        std::set<std::pair<int, int>> targets;
+        // The TC contract fixes the immediately following measured addresses;
+        // arm only their actual Home planes, not every configured node.
+        const char *variant = std::getenv("EP_ORDER_VARIANT");
+        const bool localIsh = !backend->_wideIsh && variant &&
+            (std::string(variant) == "dmb-ish" || std::string(variant) == "dsb-ish");
+        const char *seedText = std::getenv("EP_ORDER_SEED");
+        const uint64_t seed = seedText ? std::strtoull(seedText, nullptr, 0) : 101;
+        const int home = localIsh ? backend->_nodeId :
+            (seed + round) % backend->_addrMap.numNodes();
+        if (!queue && argument != 1) {
+            targets.insert({home, 0});
+            if (argument == 3 || argument == 4) {
+                targets.clear();
+                targets.insert({localIsh ? backend->_nodeId :
+                    (home + 1) % backend->_addrMap.numNodes(),
+                    localIsh ? backend->_numSockets - 1 : 0});
+            }
+        }
+        // Queue profiles are injected at EP itself for local hits. Home wire
+        // profiles are configured only when a real downstream request exists;
+        // no unused Home injection is fabricated for a silent cache hit.
+        backend->_injectionHomes = targets;
+        for (const auto &target : targets)
+            if (!adapter->sendOuterFence(target.first, target.second, body, {}, true))
+                return -16;
+        inform("[ORDER-INJECT] phase=ARM session=%lu node=%d cpu=%d context=%d "
+               "contextGeneration=%lu round=%lu argument=%lu capacity=%lu "
+               "eventSeq=%lu tick=%lu\n", stream->session, backend->_nodeId,
+               cpu, context, stream->generation, round, argument,
+               backend->_storeQueueCapacity, ++backend->_orderEventSeq, curTick());
+        return 0;
+    }
+    return -95; // no actual endpoint/stream => EOPNOTSUPP, never fake success.
+}
+
+Tick
+EPBackend::outerStoreDataReady(const cc::order::Stamp &order, uint64_t commitId)
+{
+    if (!_orderDataDelaysRemaining || !order.seq) return curTick();
+    --_orderDataDelaysRemaining;
+    const Tick delay = 2000000;
+    inform("[ORDER-INJECT] phase=DATA_DELAY session=%lu node=%d cpu=%u "
+           "contextGeneration=%lu orderSeq=%lu commitId=%lu round=%lu "
+           "argument=%lu delayTicks=%lu eventSeq=%lu tick=%lu\n",
+           order.stream.session, _nodeId, order.stream.cpu,
+           order.stream.generation, order.seq, commitId, _orderInjectionRound,
+           _orderInjectionArgument, delay, ++_orderEventSeq, curTick());
+    return curTick() + delay;
+}
+
+void
+EPBackend::receiveOuterStoreData(const cc::order::Stream &s, uint64_t seq,
+                                 uint64_t address, std::vector<uint8_t> payload,
+                                 std::function<void(const std::vector<uint8_t>&)> deliver)
+{
+    const auto *entry = _outerOrder.find(s, seq);
+    const auto stamp = entry ? injectionStamp(cc::order::stamp(entry->access)) : cc::order::Stamp{};
+    const bool selected = cc::testonly::enabled() && entry &&
+        (_orderInjectionArgument & 0x100) && injectionAccess(entry->access) &&
+        (address & 0x7ffffc0ULL) == 0x280000 && _storeQueueCapacity >= 2 &&
+        ((_orderInjectionArgument >> 4) & 3) == 1;
+    if (selected && _orderDataDelaysRemaining && !_heldStoreDelivery.deliver) {
+        --_orderDataDelaysRemaining;
+        _heldStoreData = stamp;
+        _heldStoreAddress = address;
+        _heldStoreEpoch = _injectionEpoch;
+        _heldStoreDelivery = {std::move(payload), std::move(deliver)};
+        return;
+    }
+    fatal_if(!_storeDataArrivals.emplace(ArchStoreId{s, seq},
+        StoreDataArrival{std::move(payload), std::move(deliver)}).second,
+        "Duplicate store data ingress identity");
+    traceOuterQueue("DATA", stamp, seq, address, 0);
+    if (selected && _heldStoreDelivery.deliver) {
+        fatal_if(!(s == _heldStoreData.stream) || seq <= _heldStoreData.seq ||
+            address != _heldStoreAddress || _heldStoreEpoch != _injectionEpoch,
+            "TEST-ONLY store payload reorder identity mismatch");
+        // Both payloads have actually arrived at the store ingress. Deliver the
+        // later one first into its receive slot, then the held earlier payload.
+        // Dispatch to the cache in architectural order; never reverse APPLY.
+        const ArchStoreId firstId{_heldStoreData.stream, _heldStoreData.seq};
+        fatal_if(!_storeDataArrivals.emplace(firstId, std::move(_heldStoreDelivery)).second,
+                 "Duplicate held store data identity");
+        _heldStoreDelivery = {};
+        traceOuterQueue("DATA", _heldStoreData, _heldStoreData.seq, address, 0);
+        ++_queueDataReordered;
+        auto first = std::move(_storeDataArrivals.at(firstId));
+        _storeDataArrivals.erase(firstId);
+        first.deliver(first.payload);
+    }
+    auto next = std::move(_storeDataArrivals.at({s, seq}));
+    _storeDataArrivals.erase({s, seq});
+    next.deliver(next.payload);
+}
+
+bool
+EPBackend::testOnlyQueueAck(const cc::order::Stamp &stamp, uint64_t line) const
+{
+    const auto *entry = _outerOrder.find(stamp.stream, stamp.seq);
+    return cc::testonly::enabled() && entry && entry->access.store &&
+        (_orderInjectionArgument & 0x100) && ((_orderInjectionArgument >> 4) & 3) == 2 &&
+        injectionAccess(entry->access) && cc::order::injectionEpoch(stamp) == _injectionEpoch &&
+        (line & 0x7ffffc0ULL) == 0x280000 && !_queueAckLost;
+}
+
+void
+EPBackend::noteTestOnlyQueueAck(const char *phase, const CoherenceMessage &req,
+                               const cc::order::Stamp &parent, uint64_t delay)
+{
+    fatal_if(!cc::testonly::enabled(), "TEST-ONLY queue ACK gate is disabled");
+    const auto arch = _archStoreCommitIds.find({parent.stream, parent.seq});
+    const auto line = _archStoreLines.find({parent.stream, parent.seq});
+    fatal_if(arch == _archStoreCommitIds.end() || line == _archStoreLines.end() ||
+        cc::order::injectionEpoch(parent) != _injectionEpoch ||
+        std::get<0>(line->second) != req.h.dstNode ||
+        std::get<1>(line->second) != req.h.dstSocket ||
+        std::get<2>(line->second) != (req.h.homeLinePa & 0x7ffffc0ULL),
+        "TEST-ONLY queue ACK lost its live architectural parent");
+    const std::string p(phase);
+    if (p == "ACK_DROP") ++_queueAckLost;
+    if (p == "ACK_DUPLICATE") ++_queueAckDuplicated;
+    if (p == "LATE_CLEAR") _queueLateClearTicks = delay;
+    inform("[ORDER-QUEUE] phase=%s session=%lu node=%d socket=%d cpu=%u context=%u contextGeneration=%lu "
+           "orderSeq=%lu commitId=%lu reqId=%lu epoch=%lu home=%u:%u line=%lu stage=%s "
+           "wireSession=%lu wireGeneration=%lu wireOrderSeq=%lu injectionEpoch=%lu "
+           "delayTicks=%lu eventSeq=%lu tick=%lu\n", phase, parent.stream.session,
+           _nodeId, std::get<1>(line->second), parent.stream.cpu, parent.stream.context,
+           parent.stream.generation, parent.seq, arch->second, req.h.reqId, req.h.epoch,
+           req.h.dstNode, req.h.dstSocket, std::get<2>(line->second), outerQueueStage().c_str(),
+           req.h.order.stream.session, req.h.order.stream.generation, req.h.order.seq,
+           _injectionEpoch, delay,
+           ++_orderEventSeq, curTick());
+}
+
+cc::order::Access
+EPBackend::normalizeOuterAccess(cc::order::Access a) const
+{
+    if (!_wideIsh && a.domain == cc::order::Domain::Outer &&
+        (!isDsmAddrCrossNode(a.address) ||
+         homeNodeCrossNode(a.address) == _nodeId))
+        a.domain = cc::order::Domain::Inner;
+    return a;
+}
+
+uint64_t
+EPBackend::registerOuterAccess(cc::order::Access a)
+{
+    if (!_outerOrderEnabled) return a.seq ? a.seq : 1;
+    if (a.seq) {
+        const auto *existing = _outerOrder.find(a.stream, a.seq);
+        return existing && _outerOrder.canAccept(normalizeOuterAccess(a)) ? a.seq : 0;
+    }
+    a = normalizeOuterAccess(a);
+    if (!outerArchStoreCanAccept(a)) {
+        noteStoreQueueBackpressure(a.address, 0); return 0;
+    }
+    std::vector<cc::order::Stream> old;
+    for (const auto &s : _outerOrder.streams())
+        if (s.first.session == a.stream.session && s.first.cpu == a.stream.cpu &&
+            s.first.context == a.stream.context &&
+            s.first.generation < a.stream.generation && outerOrderDrained(s.first))
+            old.push_back(s.first);
+    for (const auto &s : old) {
+        fatal_if(!_outerOrder.retireStream(s), "Bounded generation retirement failed");
+        _evidenceStreams.erase(s);
+        _evidencePrelude.erase(s);
+        _evidenceActive.erase(s);
+        for (auto i = _orderRetirements.begin(); i != _orderRetirements.end(); )
+            if (i->first.first == s) i = _orderRetirements.erase(i); else ++i;
+    }
+    const auto seq = _outerOrder.registerAccess(a);
+    if (seq) {
+        if (evidenceCandidate(a.stream) && !_evidenceStreams.count(a.stream)) {
+            const auto sid = _nextEvidenceStream++;
+            _evidenceStreams.emplace(a.stream, sid);
+            _evidencePrelude[a.stream] = csprintf("[ORDER-STREAM] sid=%d:%lu session=%lu node=%d "
+                "cpu=%u contextGeneration=%lu\n", _nodeId, sid, a.stream.session,
+                _nodeId, a.stream.cpu, a.stream.generation);
+        }
+        if (_orderObservations && _observedAccesses.insert({a.stream, seq}).second)
+            __atomic_add_fetch(&_orderObservations[(_nodeId * 4 + a.stream.cpu) * 2], 1, __ATOMIC_RELEASE);
+        const bool retried = _archRejected.erase({a.stream, a.seq, a.address});
+        if (retried) ++_storeQueueRetried;
+        fatal_if(!_outerOrder.addChild(a.stream, seq, cc::order::Child{
+            cc::order::ChildKind::Control, static_cast<uint16_t>(_nodeId),
+            UINT16_MAX, 0, seq}), "Cannot reserve local publication child");
+        const cc::order::Child child{cc::order::ChildKind::Control,
+            static_cast<uint16_t>(_nodeId), UINT16_MAX, 0, seq};
+        const bool localInjection = _orderInjectionArgument == 1 && injectionAccess(a) && a.store;
+        if (localInjection) _injectedLocal.insert({a.stream, seq});
+        orderEvidence(a.stream, seq, "[ORDER-OBLIGATION] phase=REGISTER childId=%s kind=%s",
+            outerChildId(child).c_str(), localInjection ? "publication" : "local-publication");
+        if (a.store && !a.seq) {
+            const int home = isDsmAddrCrossNode(a.address) ? homeNodeCrossNode(a.address) : _nodeId;
+            int socket = _addrMap.homeSocket(_nodeId, a.address);
+            if (socket < 0) socket = 0;
+            const auto line = isDsmAddrCrossNode(a.address) ?
+                _addrMap.dsmOffset(a.address) & ~63ULL : a.address & ~63ULL;
+            const ArchStoreLine key{home, socket, line};
+            _archStoreQueues[key].push_back({a.stream, seq});
+            _archStoreLines.emplace(ArchStoreId{a.stream, seq}, key);
+            _archStoreCommitIds.emplace(ArchStoreId{a.stream, seq}, _nextArchStoreCommitId++);
+            ++_archStoreDepth;
+            _archStoreHighWater = std::max(_archStoreHighWater,
+                                           _archStoreQueues[key].size());
+            a.seq = seq;
+            // Bind a real refused/retried demand to the eventual immutable
+            // architectural identity, rather than emitting anonymous REJECTs.
+            if (retried) {
+                traceOuterQueue("REJECT", cc::order::stamp(a), seq, a.address, socket);
+                traceOuterQueue("RETRY", cc::order::stamp(a), seq, a.address, socket);
+            }
+            traceOuterQueue("ADMIT", cc::order::stamp(a), seq, a.address, socket);
+        }
+        orderEvidence(a.stream, seq, "[OUTER-ORDER] event=accept");
+    }
+    return seq;
+}
+
+void
+EPBackend::refineOuterAtomic(const cc::order::Stream &stream, uint64_t seq,
+                              bool didWrite, bool acquire, bool release)
+{
+    if (!_outerOrderEnabled || !seq) return;
+    fatal_if(!_outerOrder.refineAtomic(stream, seq, didWrite, acquire, release),
+             "Atomic outcome refinement lost live identity");
+    // Wire retries/ACK confirmation keep their original immutable stamp.
+    // Only effective architectural outcome/filtering is refined in Tracker.
+}
+
+void
+EPBackend::retireArchStores()
+{
+    for (auto q = _archStoreQueues.begin(); q != _archStoreQueues.end(); ) {
+        while (!q->second.empty()) {
+            const auto id = q->second.front();
+            const auto *entry = _outerOrder.find(id.first, id.second);
+            if (entry && !entry->complete()) break;
+            if (!entry && !_outerOrder.retired(id.first, id.second)) break;
+            cc::order::Stamp order; order.stream = id.first; order.seq = id.second;
+            traceOuterQueue("COMPLETE", order, id.second, std::get<2>(q->first),
+                             std::get<1>(q->first));
+            // This is a terminal architectural store on the workload's
+            // independent line, not a retry, tick or inferred peer progress.
+            if ((_orderInjectionArgument & 0x100) && std::get<2>(q->first) == 0x281000)
+                ++_queueIndependentProgress;
+            _archStoreLines.erase(id); _archStoreCommitIds.erase(id);
+            q->second.pop_front(); --_archStoreDepth;
+        }
+        if (q->second.empty()) q = _archStoreQueues.erase(q); else ++q;
+    }
+}
+
+void
+EPBackend::completeOuterAccess(const cc::order::Stream &s, uint64_t seq,
+                                uint64_t localPa)
+{
+    if (!_outerOrderEnabled || !seq) return;
+    const auto *entry = _outerOrder.find(s, seq);
+    fatal_if(entry && (entry->access.address & ~63ULL) != (localPa & ~63ULL),
+             "Outer order CPU completion address/identity mismatch");
+    if (_orderObservations && _observedAccesses.erase({s, seq})) {
+        __atomic_sub_fetch(&_orderObservations[(_nodeId * 4 + s.cpu) * 2], 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&_orderObservations[(_nodeId * 4 + s.cpu) * 2 + 1], 1, __ATOMIC_RELEASE);
+    }
+    fatal_if(!_outerOrder.markComplete(s, seq, false),
+             "Outer order completion for unknown CPU identity seq=%lu", seq);
+    orderEvidence(s, seq, "[OUTER-ORDER] event=cpu_return");
+    serviceOuterOrder();
+}
+
+void
+EPBackend::notifyOuterAccessPublished(const cc::order::Stream &stream, uint64_t seq)
+{
+    if (!_outerOrderEnabled || !seq) return;
+    const auto *live = _outerOrder.find(stream, seq);
+    if (!live || live->sealed) return; // terminal duplicate; no second retirement.
+    // TEST-ONLY capacity hold: a fixed delay is too short on HA (each STR
+    // performs a real permission handshake). Keep the first publication proof
+    // until an actual successor has encountered the finite queue bound. CPU
+    // data returns and independent-line traffic continue normally.
+    if (cc::testonly::enabled() && (_orderInjectionArgument & 0x100) &&
+        seq == _orderInjectedPublicationSeq &&
+        _delayedLocalPublications.count({stream, seq}) && !_queueCapacityRejected) {
+        auto *event = new EventFunctionWrapper([this, stream, seq] {
+            notifyOuterAccessPublished(stream, seq);
+        }, "TEST-ONLY wait for real queue backpressure", true);
+        schedule(event, curTick() + 100000);
+        return;
+    }
+    if (_queueAckPublications.count({stream, seq})) return;
+    const auto parent = injectionStamp(cc::order::stamp(live->access));
+    if (!_haEndpointEnabled && testOnlyQueueAck(parent, live->access.address)) {
+        const auto line = _archStoreLines.find({stream, seq});
+        fatal_if(line == _archStoreLines.end(), "TEST-ONLY cached ACK has no queue parent");
+        const auto home = std::get<0>(line->second), socket = std::get<1>(line->second);
+        const auto homePa = _addrMap.buildDsmPA(home, home, std::get<2>(line->second), socket);
+        auto *adapter = getUBAdapter(0);
+        if (adapter && adapter->replayTestOnlyQueueClear(parent, homePa, [this, stream, seq] {
+                _queueAckPublications.erase({stream, seq});
+                notifyOuterAccessPublished(stream, seq);
+            })) {
+            _queueAckPublications.insert({stream, seq});
+            return;
+        }
+    }
+    if (_injectedLocal.count({stream, seq}) && testDeliveryHold(stream, seq)) return;
+    if (_injectedLocal.count({stream, seq}) && !_delayedLocalPublications.count({stream, seq})) {
+        // The explicit TEST-ONLY handshake already measured the hold above.
+        const bool handshake = cc::testonly::enabled() && _testDelivery &&
+            cc::testonly::load(_testDelivery[_nodeId * 4 + stream.cpu].released);
+        _delayedLocalPublications.insert({stream, seq});
+        auto *event = new EventFunctionWrapper([this, stream, seq] {
+            notifyOuterAccessPublished(stream, seq);
+        }, "measured local publication delay", true);
+        if (!handshake) schedule(event, curTick() + 20000001);
+        else delete event;
+        inform("[ORDER-INJECT] phase=TRIGGER action=LOCAL_PUBLICATION session=%lu node=%d cpu=%u "
+               "contextGeneration=%lu round=%lu argument=1 orderSeq=%lu line=%lu delayTicks=%lu tick=%lu\n",
+                stream.session, _nodeId, stream.cpu, stream.generation, _orderInjectionRound,
+                seq, live->access.address & ~63ULL,
+                handshake ? curTick() - _testPublicationStart.at({stream, seq}) : 20000001UL, curTick());
+        if (!handshake) return;
+    }
+    if ((_orderInjectionArgument & 0x100) && _orderPublicationDelaysRemaining &&
+        isDsmAddrCrossNode(live->access.address) &&
+        (_addrMap.dsmOffset(live->access.address) & ~63ULL) == 0x280000 &&
+        _archStoreLines.count({stream, seq})) {
+        --_orderPublicationDelaysRemaining;
+        _orderInjectedPublicationSeq = seq;
+        _delayedLocalPublications.insert({stream, seq});
+        const unsigned profile = (_orderInjectionArgument >> 4) & 3;
+        const Tick delay = profile == 2 ? 20000001 : 2000000;
+        if (profile == 2) {
+            inform("[ORDER-INJECT] phase=PUBLICATION_ACK_HOLD session=%lu node=%d "
+                   "cpu=%u contextGeneration=%lu orderSeq=%lu tick=%lu\n",
+                   stream.session, _nodeId, stream.cpu, stream.generation, seq, curTick());
+        }
+        auto *event = new EventFunctionWrapper([this, stream, seq, profile] {
+            notifyOuterAccessPublished(stream, seq);
+        }, "outer ordered store publication delay", true);
+        schedule(event, curTick() + delay);
+        inform("[ORDER-INJECT] phase=PUBLICATION_DELAY session=%lu node=%d cpu=%u "
+               "contextGeneration=%lu orderSeq=%lu round=%lu stage=%s "
+               "delayTicks=%lu eventSeq=%lu tick=%lu\n", stream.session, _nodeId,
+               stream.cpu, stream.generation, seq, _orderInjectionRound,
+               outerOrderStage(), delay, ++_orderEventSeq, curTick());
+        return;
+    }
+    // This proves local completion-proof reordering only. It is deliberately
+    // not counted as wire data reordering / packet loss in the strict checker.
+    traceOuterAccess(stream, seq);
+    if (_archStoreLines.count({stream, seq})) {
+        const auto *entry = _outerOrder.find(stream, seq);
+        if (entry) traceOuterQueue("APPLY", cc::order::stamp(entry->access), seq,
+                                   entry->access.address, 0);
+    }
+    const cc::order::Child child{cc::order::ChildKind::Control,
+        static_cast<uint16_t>(_nodeId), UINT16_MAX, 0, seq};
+    const char *localProof = live->access.store ? "StoreVisible" : "LoadComplete";
+    const bool injected = _injectedLocal.erase({stream, seq});
+    _delayedLocalPublications.erase({stream, seq});
+    orderEvidence(stream, seq, "[ORDER-OBLIGATION] phase=COMPLETE childId=%s kind=%s "
+        "proof=%s injected=%d delayTicks=%lu", outerChildId(child).c_str(),
+        injected ? "publication" : "local-publication", localProof, injected,
+        injected ? (_testPublicationStart.count({stream, seq}) ?
+            curTick() - _testPublicationStart.at({stream, seq}) : 20000001UL) : 0UL);
+    _testPublicationStart.erase({stream, seq});
+    fatal_if(!_outerOrder.childComplete(stream, seq, cc::order::Child{
+        cc::order::ChildKind::Control, static_cast<uint16_t>(_nodeId),
+        UINT16_MAX, 0, seq}) || !_outerOrder.seal(stream, seq),
+        "Unknown local publication identity");
+    serviceOuterOrder();
+}
+
+void
+EPBackend::cancelOuterAccess(const cc::order::Stream &s, uint64_t seq,
+                             bool pendingPublication)
+{
+    if (!_outerOrderEnabled || !seq) return;
+    if (_orderObservations && _observedAccesses.erase({s, seq}))
+        __atomic_sub_fetch(&_orderObservations[(_nodeId * 4 + s.cpu) * 2], 1, __ATOMIC_RELEASE);
+    if (pendingPublication) {
+        fatal_if(!_outerOrder.cancelPendingPublication(s, seq),
+                 "Unknown pending publication cancellation");
+        orderEvidence(s, seq, "[OUTER-ORDER] event=cpu_cancel");
+        serviceOuterOrder(); return;
+    }
+    fatal_if(!_outerOrder.cancel(s, seq), "Unknown cancelled order identity");
+    fatal_if(!_outerOrder.childComplete(s, seq, cc::order::Child{
+        cc::order::ChildKind::Control, static_cast<uint16_t>(_nodeId),
+         UINT16_MAX, 0, seq}), "Unknown cancelled publication identity");
+    orderEvidence(s, seq, "[OUTER-ORDER] event=cpu_cancel");
+    const cc::order::Child child{cc::order::ChildKind::Control,
+        static_cast<uint16_t>(_nodeId), UINT16_MAX, 0, seq};
+    orderEvidence(s, seq, "[ORDER-OBLIGATION] phase=CANCEL childId=%s "
+        "kind=local-publication proof=Squash", outerChildId(child).c_str());
+    serviceOuterOrder();
+}
+
+bool
+EPBackend::bindOuterChild(const cc::order::Stamp &raw,
+                          const cc::order::Child &child)
+{
+    if (!_outerOrderEnabled || !raw.seq) return true;
+    auto existing = _orderChildren.find(child);
+    if (existing != _orderChildren.end()) {
+        fatal_if(!(existing->second.stream == raw.stream) ||
+                 existing->second.seq != raw.seq, "Outer child identity rebound");
+        return true;
+    }
+    const auto *entry = _outerOrder.find(raw.stream, raw.seq);
+    fatal_if(!entry, "Outer child has no live architectural parent seq=%lu", raw.seq);
+    const auto order = cc::order::stamp(entry->access);
+    if (!_outerOrder.addChild(order.stream, order.seq, child)) return false;
+    _orderChildren.emplace(child, order);
+    _orderRetirements.try_emplace({order.stream, {child.node, child.socket}});
+    for (auto &f : _orderFences) {
+        if (f.second.fence.stream == order.stream &&
+            order.seq <= f.second.fence.cut &&
+            cc::order::selected(entry->access, f.second.fence.domain,
+                                f.second.fence.access, _wideIsh))
+            f.second.targets.try_emplace({child.node, child.socket}, false);
+    }
+    orderEvidence(order.stream, order.seq, "[ORDER-OBLIGATION] phase=REGISTER "
+        "childId=%s kind=%s home=%u:%u", outerChildId(child).c_str(),
+        outerChildKind(child.kind), child.node, child.socket);
+    return true;
+}
+
+cc::order::Stamp
+EPBackend::outerChildStamp(const cc::order::Child &child) const
+{
+    auto i = _orderChildren.find(child);
+    return i == _orderChildren.end() ? cc::order::Stamp{} : injectionStamp(i->second);
+}
+
+void
+EPBackend::finishOuterChild(const cc::order::Child &child)
+{
+    auto i = _orderChildren.find(child);
+    if (i == _orderChildren.end()) return;
+    const auto order = i->second;
+    const char *proof = child.kind == cc::order::ChildKind::Grant ? "ClearAck" :
+        child.kind == cc::order::ChildKind::HAInstall ? "InstallAck" :
+        child.kind == cc::order::ChildKind::Atomic ? "AtomicResultAck" :
+        child.kind == cc::order::ChildKind::Upgrade ? "InvalidateAck" : "PublicationAck";
+    uint64_t measuredDelay = 0;
+    if (cc::testonly::enabled() && _testDelivery) {
+        const auto &d = _testDelivery[_nodeId * 4 + order.stream.cpu];
+        if (cc::testonly::load(d.epoch) == _injectionEpoch &&
+            cc::testonly::load(d.released) &&
+            cc::testonly::load(d.targetGeneration) == order.stream.generation &&
+            cc::testonly::load(d.targetSeq) == order.seq &&
+            (cc::testonly::load(d.targetReq) == child.id ||
+             (_haEndpointEnabled && child.kind == cc::order::ChildKind::Upgrade &&
+              _orderInjectionArgument == 2)))
+            measuredDelay = cc::testonly::load(d.delay);
+        if (measuredDelay) {
+            auto &receipt = _testDelivery[_nodeId * 4 + order.stream.cpu];
+            cc::testonly::store(receipt.consumed, 1);
+            inform("[ORDER-DELIVERY] phase=CONSUME testOnly=1 epoch=%lu "
+                   "contextGeneration=%lu orderSeq=%lu childId=%lu tick=%lu\n",
+                   _injectionEpoch, order.stream.generation, order.seq, child.id, curTick());
+        }
+    }
+    orderEvidence(order.stream, order.seq, "[ORDER-OBLIGATION] phase=COMPLETE "
+        "childId=%s kind=%s home=%u:%u proof=%s injected=%d delayTicks=%lu", outerChildId(child).c_str(),
+        outerChildKind(child.kind), child.node, child.socket, proof,
+        measuredDelay != 0, measuredDelay);
+    _orderChildren.erase(i);
+    fatal_if(!_outerOrder.childComplete(order.stream, order.seq, child),
+             "Outer child completed without parent responsibility");
+    serviceOuterOrder();
+}
+
+bool
+EPBackend::submitOuterFence(cc::order::Fence f, std::function<void()> completion)
+{
+    if (!_outerOrderEnabled) { completion(); return true; }
+    for (const auto &s : _outerOrder.streams())
+        if (s.first.session == f.stream.session && s.first.cpu == f.stream.cpu &&
+            s.first.context == f.stream.context &&
+            s.first.generation < f.stream.generation && !outerOrderDrained(s.first))
+            return false;
+    if (!_outerOrder.beginFence(f)) return false;
+    const auto key = std::make_pair(f.stream, f.id);
+    if (_orderFences.count(key)) return true;
+    auto state = _outerOrder.streams().find(f.stream);
+    if (f.id <= state->second.retiredFence) { completion(); return true; }
+    PendingOrderFence pending;
+    pending.fence = f; pending.completion = std::move(completion);
+    const auto &streamState = _outerOrder.streams().at(f.stream);
+    const auto measurement = _orderMeasurements.find(f.stream.cpu);
+    if (measurement != _orderMeasurements.end()) {
+        pending.round = measurement->second.round;
+        pending.measurement = measurement->second.stage == 1 ? "precheck" :
+                              measurement->second.stage >= 2 ? "scope" : "setup";
+        static const char *stages[] = {"setup", "precheck", "ish", "osh", "sy"};
+        pending.stage = stages[measurement->second.stage];
+        pending.peerStart = measurement->second.peerStart;
+    } else {
+        pending.round = _orderInjectionRound;
+        pending.stage = outerOrderStage();
+        if (evidenceWindow(f.stream)) pending.measurement = "completion";
+        pending.peerStart = observeOtherPEs(f.stream.cpu).first;
+    }
+    pending.unrelatedPending = observeOtherPEs(f.stream.cpu).second;
+    if (_injectionActive && f.stream == _injectionStream &&
+        pending.measurement == "completion" && pending.round == _orderInjectionRound)
+        pending.injectionEpoch = _injectionEpoch;
+    for (const auto &entry : streamState.audit) {
+        if (!_evidenceActive.count(f.stream)) break;
+        if (entry.first > f.cut || !cc::order::selected(entry.second,
+                f.domain, f.access, _wideIsh)) continue;
+        if (!pending.accesses.empty()) pending.accesses += ",";
+        pending.accesses += std::to_string(f.stream.session) + ":" +
+            std::to_string(_nodeId) + ":" + std::to_string(f.stream.cpu) + ":" +
+            std::to_string(f.stream.generation) + ":" + std::to_string(entry.first);
+    }
+    // Capture actual selected causal endpoints once. No global home mask, and
+    // no post-cut request can extend this set.
+    for (const auto &child : _orderChildren) {
+        if (!(child.second.stream == f.stream) || child.second.seq > f.cut)
+            continue;
+        const auto *entry = _outerOrder.find(f.stream, child.second.seq);
+        if (entry && cc::order::selected(entry->access, f.domain, f.access, _wideIsh))
+            pending.targets[{child.first.node, child.first.socket}] = false;
+    }
+    for (const auto &target : pending.targets) {
+        if (!pending.targetList.empty()) pending.targetList += ",";
+        pending.targetList += std::to_string(target.first.first) + ":" +
+                              std::to_string(target.first.second);
+    }
+    const auto round = pending.round;
+    const auto stage = pending.stage;
+    const auto measurementName = pending.measurement;
+    _orderFences.emplace(key, std::move(pending));
+    const char *kind = f.kind == cc::order::FenceKind::Dmb ? "dmb" : "dsb";
+    const char *domain = f.domain == cc::order::Domain::Inner ? "ish" :
+                         f.domain == cc::order::Domain::Outer ? "osh" : "sy";
+    const char *access = f.access == cc::order::AccessClass::Loads ? "ld" :
+                         f.access == cc::order::AccessClass::Stores ? "st" : "all";
+    inform("[ORDER-FENCE] phase=BEGIN session=%lu node=%d cpu=%u "
+           "contextGeneration=%lu fenceId=%lu cutSeq=%lu kind=%s domain=%s "
+            "accessClass=%s round=%lu stage=%s measurement=%s initiator=%d:%u eventSeq=%lu tick=%lu\n",
+           f.stream.session, _nodeId, f.stream.cpu, f.stream.generation, f.id,
+            f.cut, kind, domain, access, round, stage.c_str(), measurementName.c_str(), _nodeId, f.stream.cpu,
+            ++_orderEventSeq, curTick());
+    inform("[OUTER-FENCE] event=begin session=%lu node=%d cpu=%u context=%u "
+           "generation=%lu fence_id=%lu cut_seq=%lu kind=%u domain=%u "
+           "access=%u tick=%lu\n", f.stream.session, _nodeId, f.stream.cpu,
+           f.stream.context, f.stream.generation, f.id, f.cut, unsigned(f.kind),
+            unsigned(f.domain), unsigned(f.access), curTick());
+    if (cc::testonly::enabled() && _testDelivery && measurementName == "completion") {
+        auto &d = _testDelivery[_nodeId * 4 + f.stream.cpu];
+        fatal_if(cc::testonly::load(d.epoch) != _injectionEpoch,
+                 "FAIL_INJECTION_NOT_ARMED: TEST-ONLY delivery epoch");
+        const auto observer = cc::testonly::load(d.observer);
+        cc::testonly::store(d.observerStart, __atomic_load_n(
+            &_orderObservations[observer * 2 + 1], __ATOMIC_ACQUIRE));
+        cc::testonly::store(d.generation, f.stream.generation);
+        cc::testonly::store(d.cut, f.cut); cc::testonly::store(d.fence, f.id);
+        cc::testonly::store(d.open, 1);
+        inform("[ORDER-DELIVERY] phase=CUT_OPEN testOnly=1 epoch=%lu fenceId=%lu cutSeq=%lu observer=%lu tick=%lu\n",
+               _injectionEpoch, f.id, f.cut, observer, curTick());
+    }
+    serviceOuterOrder();
+    return true;
+}
+
+void
+EPBackend::serviceOuterOrder()
+{
+    if (!_outerOrderEnabled || _servicingOuterOrder) return;
+    _servicingOuterOrder = true;
+    retireArchStores();
+    for (auto &item : _orderRetirements) {
+        const auto stream = item.first.first;
+        const auto route = item.first.second;
+        const auto state = _outerOrder.streams().find(stream);
+        if (state == _outerOrder.streams().end()) continue;
+        const auto cut = state->second.completed;
+        const auto fence = state->second.retiredFence;
+        if (item.second.inflight || (cut <= item.second.completed &&
+                                     fence <= item.second.fence)) continue;
+        auto *adapter = getUBAdapter(0);
+        if (!adapter) continue;
+        UBOuterFenceReqBody body;
+        body.fence.stream = stream; body.fence.cut = cut;
+        body.terminalEvidence = 1;
+        body.retireThrough = state->second.retiredFence;
+        const auto key = item.first;
+        if (adapter->sendOuterFence(route.first, route.second, body,
+            [this, key, cut, fence] {
+                auto i = _orderRetirements.find(key);
+                if (i != _orderRetirements.end()) {
+                    i->second.inflight = false;
+                    i->second.completed = cut; i->second.fence = fence;
+                }
+                serviceOuterOrder();
+            })) {
+                item.second.inflight = true; item.second.pending = cut;
+            }
+    }
+    for (auto it = _orderFences.begin(); it != _orderFences.end(); ) {
+        auto &pending = it->second;
+        const auto f = pending.fence;
+        pending.unrelatedPending = std::max(pending.unrelatedPending,
+                                            observeOtherPEs(f.stream.cpu).second);
+        if (cc::testonly::enabled() && _testDelivery && pending.injectionEpoch) {
+            const auto &d = _testDelivery[_nodeId * 4 + f.stream.cpu];
+            fatal_if(cc::testonly::load(d.epoch) != pending.injectionEpoch,
+                     "FAIL_INJECTION_NOT_ARMED: TEST-ONLY live fence epoch changed");
+            if (!cc::testonly::load(d.released) || !cc::testonly::load(d.consumed)) {
+                ++it; continue;
+            }
+        }
+        if (!_outerOrder.fenceReady(f)) { ++it; continue; }
+        if (!pending.snapshot) {
+            // Parents are now sealed, so every late child is known. The cut
+            // descriptor was frozen at BEGIN; only child deltas may join it.
+            std::set<OrderHome> homes;
+            pending.accesses.clear(); pending.targetList.clear();
+            for (const auto &a : _outerOrder.streams().at(f.stream).audit) {
+                if (!_evidenceActive.count(f.stream)) break;
+                if (a.first > f.cut || !cc::order::selected(a.second, f.domain, f.access, _wideIsh)) continue;
+                if (!pending.accesses.empty()) pending.accesses += ",";
+                pending.accesses += std::to_string(f.stream.session) + ":" + std::to_string(_nodeId) + ":" +
+                    std::to_string(f.stream.cpu) + ":" + std::to_string(f.stream.generation) + ":" + std::to_string(a.first);
+                const int home = isDsmAddrCrossNode(a.second.address) ? homeNodeCrossNode(a.second.address) : _nodeId;
+                homes.insert({home, std::max(0, _addrMap.homeSocket(_nodeId, a.second.address))});
+            }
+            for (const auto &home : homes) {
+                auto &list = pending.targets.count(home) ? pending.targetList : pending.elidedList;
+                if (!list.empty()) list += ",";
+                list += std::to_string(home.first) + ":" + std::to_string(home.second);
+            }
+            // Bound each physical evidence record, without dropping any member
+            // of the immutable predecessor cut.  2800 payload bytes leaves
+            // room for the complete descriptor and gem5's logging prefix.
+            std::vector<std::string> chunks;
+            size_t start = 0;
+            while (start < pending.accesses.size()) {
+                size_t end = start, entries = 0;
+                while (end < pending.accesses.size() && entries < 128) {
+                    auto next = pending.accesses.find(',', end);
+                    if (next == std::string::npos) next = pending.accesses.size();
+                    if (next - start > 2800) break;
+                    end = next; ++entries;
+                    if (end == pending.accesses.size()) break;
+                    ++end;
+                }
+                if (end < pending.accesses.size() && pending.accesses[end - 1] == ',') --end;
+                fatal_if(end <= start, "Fence evidence entry exceeds chunk bound");
+                chunks.push_back(pending.accesses.substr(start, end - start));
+                start = end + 1;
+            }
+            if (chunks.empty()) chunks.emplace_back("none");
+            const size_t totalEntries = pending.accesses.empty() ? 0 :
+                1 + std::count(pending.accesses.begin(), pending.accesses.end(), ',');
+            for (size_t index = 0; index < chunks.size(); ++index) {
+                const auto &chunk = chunks[index];
+                const size_t count = chunk == "none" ? 0 : 1 + std::count(chunk.begin(), chunk.end(), ',');
+                inform("[ORDER-FENCE] phase=%s session=%lu node=%d cpu=%u contextGeneration=%lu "
+                    "fenceId=%lu cutSeq=%lu kind=%s domain=%s accessClass=%s accesses=%s targets=%s elided=%s "
+                    "chunkIndex=%lu chunks=%lu accessCount=%lu totalEntries=%lu "
+                    "round=%lu stage=%s measurement=%s initiator=%d:%u clockAligned=1 clockSource=requester-local eventSeq=%lu tick=%lu\n",
+                    index == 0 ? "SNAPSHOT" : "SNAPSHOT-ACCESS",
+                    f.stream.session, _nodeId, f.stream.cpu, f.stream.generation, f.id, f.cut,
+                   f.kind == cc::order::FenceKind::Dmb ? "dmb" : "dsb",
+                   f.domain == cc::order::Domain::Inner ? "ish" : f.domain == cc::order::Domain::Outer ? "osh" : "sy",
+                   f.access == cc::order::AccessClass::Loads ? "ld" : f.access == cc::order::AccessClass::Stores ? "st" : "all",
+                    chunk.c_str(),
+                    pending.targetList.empty() ? "none" : pending.targetList.c_str(),
+                    pending.elidedList.empty() ? "none" : pending.elidedList.c_str(),
+                    index, chunks.size(), count, totalEntries, pending.round,
+                    pending.stage.c_str(), pending.measurement.c_str(), _nodeId, f.stream.cpu, ++_orderEventSeq, curTick());
+            }
+            pending.snapshot = true;
+        }
+        for (auto &target : pending.targets) {
+            if (target.second) continue;
+            auto *adapter = getUBAdapter(0);
+            if (!adapter) continue;
+            UBOuterFenceReqBody body;
+            body.fence = f; body.terminalEvidence = 1;
+            body.retireThrough = _outerOrder.streams().at(f.stream).retiredFence;
+            const auto key = it->first;
+            const auto route = target.first;
+            if (adapter->sendOuterFence(route.first, route.second, body,
+                [this, key, route] {
+                    auto p = _orderFences.find(key);
+                    if (p != _orderFences.end()) p->second.targets.erase(route);
+                    serviceOuterOrder();
+                })) target.second = true;
+        }
+        if (!pending.targets.empty() || !_outerOrder.consumeFence(f)) {
+            ++it; continue;
+        }
+        auto completion = std::move(pending.completion);
+        const auto receipt = pending;
+        const auto peers = observeOtherPEs(f.stream.cpu);
+        const auto progress = peers.first - pending.peerStart;
+        if (pending.measurement == "scope") {
+            std::string nodes;
+            for (int n = 0; n < _addrMap.numNodes(); ++n) {
+                if (f.domain == cc::order::Domain::Inner && !_wideIsh && n != _nodeId) continue;
+                if (!nodes.empty()) nodes += ",";
+                nodes += std::to_string(n);
+            }
+            size_t participants = 0, postCut = 0;
+            std::set<uint32_t> initiators;
+            for (const auto &cut : _orderFences) initiators.insert(cut.second.fence.stream.cpu);
+            participants = initiators.size();
+            for (const auto &child : _orderChildren)
+                if (child.second.stream == f.stream && child.second.seq > f.cut &&
+                    pending.targets.count({child.first.node, child.first.socket})) ++postCut;
+            inform("[ORDER-SCOPE] phase=SNAPSHOT session=%lu node=%d cpu=%u contextGeneration=%lu fenceId=%lu "
+                   "cutSeq=%lu round=%lu stage=%s measurement=scope coveredNodes=%s targets=%s "
+                   "unrelatedProgress=%lu unrelatedPending=%lu collectiveParticipants=%lu postCutWaited=%lu "
+                   "clockSource=requester-local-shared-observation eventSeq=%lu tick=%lu\n", f.stream.session,
+                   _nodeId, f.stream.cpu, f.stream.generation, f.id, f.cut, pending.round, pending.stage.c_str(),
+                   nodes.c_str(), pending.targetList.empty() ? "none" : pending.targetList.c_str(),
+                   progress, pending.unrelatedPending, participants, postCut, ++_orderEventSeq, curTick());
+        }
+        it = _orderFences.erase(it);
+        inform("[OUTER-FENCE] event=return session=%lu node=%d cpu=%u context=%u "
+               "generation=%lu fence_id=%lu cut_seq=%lu kind=%u domain=%u "
+               "tick=%lu\n", f.stream.session, _nodeId, f.stream.cpu,
+               f.stream.context, f.stream.generation, f.id, f.cut,
+                unsigned(f.kind), unsigned(f.domain), curTick());
+        inform("[ORDER-FENCE] phase=RETURN session=%lu node=%d cpu=%u "
+               "contextGeneration=%lu fenceId=%lu cutSeq=%lu kind=%s domain=%s "
+                "accessClass=%s pending=0 retireCount=1 round=%lu stage=%s measurement=%s unrelatedProgress=%lu "
+               "eventSeq=%lu tick=%lu\n", f.stream.session, _nodeId, f.stream.cpu,
+               f.stream.generation, f.id, f.cut,
+               f.kind == cc::order::FenceKind::Dmb ? "dmb" : "dsb",
+               f.domain == cc::order::Domain::Inner ? "ish" :
+                   f.domain == cc::order::Domain::Outer ? "osh" : "sy",
+               f.access == cc::order::AccessClass::Loads ? "ld" :
+                   f.access == cc::order::AccessClass::Stores ? "st" : "all",
+                receipt.round, receipt.stage.c_str(), receipt.measurement.c_str(), progress, ++_orderEventSeq, curTick());
+        inform("[FENCE_RETURN] session=%lu node=%d cpu=%u contextGeneration=%lu "
+               "fenceId=%lu cutSeq=%lu kind=%s domain=%s accessClass=%s pending=0 "
+               "tick=%lu\n", f.stream.session, _nodeId,
+               f.stream.cpu, f.stream.generation, f.id, f.cut,
+               f.kind == cc::order::FenceKind::Dmb ? "dmb" : "dsb",
+               f.domain == cc::order::Domain::Inner ? "ish" :
+                   f.domain == cc::order::Domain::Outer ? "osh" : "sy",
+               f.access == cc::order::AccessClass::Loads ? "ld" :
+                   f.access == cc::order::AccessClass::Stores ? "st" : "all", curTick());
+        // Close only after the architectural RETURN is recorded. Home must not
+        // expire an injection merely because a younger ARM or tick arrived.
+        if (_injectionActive && !(_orderInjectionArgument & 0x100) &&
+            f.stream == _injectionStream && receipt.injectionEpoch == _injectionEpoch &&
+            receipt.round == _orderInjectionRound && receipt.measurement == "completion") {
+            UBOuterFenceReqBody close;
+            close.fence.stream = _injectionStream;
+            close.fence.id = UINT64_MAX; close.fence.cut = _orderInjectionRound;
+            close.acceptedCount = _orderInjectionArgument; close.retireThrough = _injectionEpoch;
+            close.reserved[0] = 1; close.reserved[1] = 1; // matching round RETURN
+            for (const auto &home : _injectionHomes)
+                fatal_if(!getUBAdapter(0)->sendOuterFence(home.first, home.second, close, {}, true),
+                         "FAIL_INJECTION_NOT_ARMED: close control capacity");
+            _injectionActive = false;
+        }
+        completion();
+        // Fence-response consumption needs a final retirement control even
+        // when no younger demand advances the access completion watermark.
+        for (auto &r : _orderRetirements)
+            if (r.first.first == f.stream && r.second.fence < f.id)
+                r.second.completed = std::min(r.second.completed, f.cut);
+        // A callback may register another fence; restart from a valid iterator.
+        it = _orderFences.begin();
+    }
+    _servicingOuterOrder = false;
+}
+
+bool
+EPBackend::outerOrderDrained(const cc::order::Stream &stream) const
+{
+    if (!_outerOrderEnabled) return true;
+    if (!_outerOrder.drained(stream)) return false;
+    const auto state = _outerOrder.streams().find(stream);
+    if (state == _outerOrder.streams().end()) return true;
+    for (const auto &item : _orderRetirements)
+        if (item.first.first == stream && (item.second.inflight ||
+            item.second.completed < state->second.completed ||
+            item.second.fence < state->second.retiredFence)) return false;
+    return true;
+}
+
+size_t
+EPBackend::pendingReservationReleases() const
+{
+    size_t result = 0;
+    for (auto *adapter : _ubAdapters)
+        if (adapter) result += adapter->pendingReservationReleases();
+    return result;
+}
+
+void
+EPBackend::printOuterOrderState(bool final) const
+{
+    size_t children = _orderChildren.size(), acks = 0;
+    size_t grants = 0;
+    for (const auto &g : _pendingGrantTxns) grants += g.second.valid;
+    for (auto *adapter : _ubAdapters)
+        if (adapter) acks += adapter->pendingOrderAcks();
+    inform("[ORDER-STATE] controller=ep node=%d tick=%lu ordinary_pending=%lu "
+           "order_children=%lu pending_fences=%lu pending_clear=%lu "
+           "pending_publication=%lu pending_release=%lu pending_order_ack=%lu "
+           "store_queue_depth=%lu store_queue_high_water=%lu store_queue_rejected=%lu\n",
+           _nodeId, curTick(), _outerOrder.pending(), children, _orderFences.size(),
+           grants, _storeQueueDepth, pendingReservationReleases(),
+           acks, _storeQueueDepth, _storeQueueHighWater, _storeQueueRejected);
+    for (auto *adapter : _ubAdapters) if (adapter) adapter->printOrderState(final);
+    if (final) {
+        const size_t pending = exitResponsibilities();
+        inform("[NODE-STATE] controller=node node=%d final=1 tick=%lu pending=%lu\n",
+               _nodeId, curTick(), pending);
+        if (_orderInjectionArgument & 0x100) printOuterQueueSummary();
+        // The footer is a completeness/checksum receipt, not inferred EOF.
+        auto *self = const_cast<EPBackend *>(this);
+        if (self->_orderEvidence) {
+            fatal_if(gzclose(self->_orderEvidence) != Z_OK,
+                     "FAIL_OBSERVATION: cannot close order evidence");
+            self->_orderEvidence = nullptr;
+        }
+    }
+}
+
+size_t
+EPBackend::exitResponsibilities() const
+{
+    size_t pending = _outerOrder.pending() + _orderChildren.size() +
+        _pendingReadTxns.size() + _haRemoteMisses.size() + _storeQueueDepth +
+        _archStoreDepth + _orderFences.size();
+    for (const auto &g : _pendingGrantTxns) pending += g.second.valid;
+    for (auto *adapter : _ubAdapters) if (adapter) pending += adapter->exitResponsibilities();
+    for (const auto &r : _orderRetirements) pending += r.second.inflight;
+    return pending;
+}
+
+void
+EPBackend::initOrderObservations()
+{
+    if (!_outerOrderEnabled) return;
+    const char *ipc = std::getenv("E2E_IPC_DIR");
+    if (!ipc) return;
+    const auto path = std::string(ipc) + "/order-observation-" + std::to_string(_orderSession);
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0600);
+    const size_t bytes = _addrMap.numNodes() * 4 * 2 * sizeof(uint64_t);
+    fatal_if(fd < 0 || ::ftruncate(fd, bytes), "Cannot allocate diagnostic observation page");
+    void *page = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ::close(fd);
+    fatal_if(page == MAP_FAILED, "Cannot map diagnostic observation page");
+    _orderObservations = static_cast<uint64_t *>(page);
+}
+
+std::pair<uint64_t, uint64_t>
+EPBackend::observeOtherPEs(uint32_t cpu) const
+{
+    uint64_t progress = 0, pending = 0;
+    if (_orderObservations)
+        for (int pe = 0; pe < _addrMap.numNodes() * 4; ++pe) {
+            if (pe == _nodeId * 4 + int(cpu)) continue;
+            pending += __atomic_load_n(&_orderObservations[pe * 2], __ATOMIC_ACQUIRE);
+            progress += __atomic_load_n(&_orderObservations[pe * 2 + 1], __ATOMIC_ACQUIRE);
+        }
+    return {progress, pending};
+}
+
+int
+EPBackend::markOuterMeasurement(int context, int cpu, uint64_t round, uint64_t stage)
+{
+    if (stage > 4) return -22;
+    for (const auto &instance : _backendInstances) {
+        auto *backend = instance.second;
+        if (!backend->_outerOrderEnabled) continue;
+        backend->_orderMeasurements[cpu] = Measurement{round, stage, backend->observeOtherPEs(cpu).first};
+    }
+    return 0;
+}
+
+std::string
+EPBackend::outerQueueStage() const
+{
+    const auto cap = _orderInjectionArgument & 3;
+    return cap == 1 ? "capacity-1" : cap == 2 ? "capacity-2" : "capacity-default";
+}
+
+const char *
+EPBackend::outerOrderStage() const
+{
+    if (_orderInjectionArgument & 0x100) {
+        const auto cap = _orderInjectionArgument & 3;
+        return cap == 1 ? "capacity-1" : cap == 2 ? "capacity-2" : "capacity-default";
+    }
+    switch (_orderInjectionArgument) {
+      case 1: return "publication";
+      case 2: return "invalidate";
+      case 3: return "clear";
+      case 4: return "install";
+      default: return "main";
+    }
+}
+
+std::string
+EPBackend::outerChildId(const cc::order::Child &c) const
+{
+    return std::to_string(unsigned(c.kind)) + ":" + std::to_string(c.node) +
+        ":" + std::to_string(c.socket) + ":" + std::to_string(c.source) +
+        ":" + std::to_string(c.id);
+}
+
+const char *
+EPBackend::outerChildKind(cc::order::ChildKind kind) const
+{
+    switch (kind) {
+      case cc::order::ChildKind::Grant: return "clear";
+      case cc::order::ChildKind::HAInstall: return "install";
+      case cc::order::ChildKind::Atomic: return "atomic";
+      case cc::order::ChildKind::Upgrade: return "invalidate";
+      case cc::order::ChildKind::Publication:
+      case cc::order::ChildKind::StoreCommit: return "publication";
+      default: return "local-publication";
+    }
+}
+
+void
+EPBackend::traceArchitectureStore(const char *phase, const cc::order::Stream &stream,
+                                  uint64_t seq, uint64_t address, uint64_t value,
+                                  uint64_t previous, uint64_t guard)
+{
+    const char *tc = std::getenv("EP_ORDER_TC");
+    if (!tc || std::string(tc) != "261" || !seq || _nodeId != 0 || stream.cpu != 0 ||
+        (address & 0x7ffffffULL) != 0x240000 || !value) return;
+    // Values come from the actual STR packet, including both equal-value STRs.
+    // Do not infer stores from guest round markers or a final memory value.
+    inform("[ORDER-STORE] phase=%s session=%lu node=%d cpu=%u contextGeneration=%lu "
+           "orderSeq=%lu line=%lu value=%lu round=%lu sameValue=%d eventSeq=%lu tick=%lu\n",
+           phase, stream.session, _nodeId, stream.cpu, stream.generation, seq,
+           address, value, value - 1, previous == value, ++_orderEventSeq, curTick());
+    if (std::string(phase) == "APPLY") {
+        // Coverage is cumulative over actual same-line stores in this run. The
+        // two deliberate same-value STRs and the dirty-owner/guard observations
+        // need not coincide in one store packet for the run to cover all three.
+        _storeCoverageSameValue |= previous == value;
+        _storeCoverageDirtyOwner |= value == 1 && previous == 0;
+        _storeCoverageNeighborGuard |= guard == 0x5a5aa5a5ULL;
+        inform("[ORDER-STORE-COVERAGE] sameValue=%d dirtyOwnerTransfer=%d neighborGuard=%d "
+               "session=%lu node=%d cpu=%u contextGeneration=%lu orderSeq=%lu tick=%lu\n",
+               _storeCoverageSameValue, _storeCoverageDirtyOwner, _storeCoverageNeighborGuard,
+               stream.session, _nodeId, stream.cpu, stream.generation, seq, curTick());
+    }
+}
+
+void
+EPBackend::traceOuterAccess(const cc::order::Stream &stream, uint64_t seq)
+{
+    const auto *entry = _outerOrder.find(stream, seq);
+    if (!entry) return;
+    std::string children;
+    for (const auto &c : entry->children) {
+        if (!children.empty()) children += ",";
+        children += outerChildId(c.first);
+    }
+    const auto &a = entry->access;
+    const int home = isDsmAddrCrossNode(a.address) ? homeNodeCrossNode(a.address) : _nodeId;
+    int socket = _addrMap.homeSocket(_nodeId, a.address);
+    if (socket < 0) socket = 0;
+    orderEvidence(stream, seq, "[ORDER-ACCESS] kind=%s home=%d:%d targetNode=%d acquire=%d release=%d line=%lu children=%s",
+           a.load && a.store ? "atomic" : a.store ? "store" : "load", home,
+            socket, home, a.acquire, a.release, a.address & ~63ULL, children.c_str());
+}
+
+void
+EPBackend::printOuterQueueSummary() const
+{
+    inform("[ORDER-QUEUE] phase=SUMMARY node=%d stage=%s capacity=%lu "
+           "maxDepth=%lu rejected=%lu retried=%lu independentProgress=%lu "
+           "dataReordered=%lu ackLost=%lu ackDuplicated=%lu lateClearTicks=%lu oldTombstoneTicks=10000000 tick=%lu\n",
+           _nodeId, outerOrderStage(), _storeQueueCapacity, _archStoreHighWater,
+           _storeQueueRejected, _storeQueueRetried, _queueIndependentProgress,
+            _queueDataReordered, _queueAckLost, _queueAckDuplicated, _queueLateClearTicks, curTick());
+}
+
+void
+EPBackend::traceOuterQueue(const char *phase, const cc::order::Stamp &order,
+                            uint64_t id, uint64_t line, int socket, uint64_t value)
+{
+    if (!_outerOrderEnabled || !order.seq) return;
+    const auto arch = _archStoreCommitIds.find({order.stream, order.seq});
+    if (arch == _archStoreCommitIds.end()) return;
+    if (!(_orderInjectionArgument & 0x100)) return;
+    const auto found = _archStoreLines.find({order.stream, order.seq});
+    if (found == _archStoreLines.end()) return;
+    const auto offset = std::get<2>(found->second);
+    socket = std::get<1>(found->second);
+    if (offset != 0x280000 && offset != 0x281000) return;
+    const auto q = _archStoreQueues.find(found->second);
+    const size_t depth = q == _archStoreQueues.end() ? 0 : q->second.size();
+    const auto measurement = _orderMeasurements.find(order.stream.cpu);
+    const auto round = measurement == _orderMeasurements.end() ?
+        _orderInjectionRound : measurement->second.round;
+    id = arch->second;
+    inform("[ORDER-QUEUE] phase=%s session=%lu node=%d socket=%d cpu=%u "
+           "contextGeneration=%lu orderSeq=%lu commitId=%lu line=%lu "
+           "value=%lu stage=%s capacity=%lu depth=%lu round=%lu independent=%d eventSeq=%lu tick=%lu\n",
+           phase, order.stream.session, _nodeId, socket, order.stream.cpu,
+           order.stream.generation, order.seq, id, offset, value,
+           outerQueueStage().c_str(), _storeQueueCapacity, depth,
+           round, offset == 0x281000,
+           ++_orderEventSeq, curTick());
+}
+
+void
+EPBackend::noteStoreQueueBackpressure(uint64_t line, int socket)
+{
+    ++_storeQueueRejected;
+    // Diagnostic only: first occurrence and powers of two. Exact ADMIT/RETRY
+    // identities and queue high-water/total remain in authoritative evidence.
+    if (_storeQueueRejected & (_storeQueueRejected - 1)) return;
+    inform("[ORDER-QUEUE-PRESSURE] phase=REJECT node=%d socket=%d line=%lu "
+           "stage=%s capacity=%lu rejected=%lu eventSeq=%lu tick=%lu\n",
+           _nodeId, socket, line, outerQueueStage().c_str(), _storeQueueCapacity,
+           _storeQueueRejected, ++_orderEventSeq, curTick());
+}
+
+void
+EPBackend::writeOrderEvidence(const std::string &record)
+{
+    const char *root = std::getenv("EP_ORDER_EVIDENCE_ROOT");
+    if (!root) {
+        inform("%s", record.c_str());
+        return;
+    }
+    if (!_orderEvidence) {
+        const auto path = std::string(root) + "/order-node" +
+                          std::to_string(_nodeId) + ".oev.gz";
+        _orderEvidence = gzopen(path.c_str(), "wb1");
+        fatal_if(!_orderEvidence, "FAIL_OBSERVATION: cannot create %s", path);
+        gzbuffer(_orderEvidence, 64 * 1024);
+        const char *header = "[ORDER-EVIDENCE] version=2 scope=measured\n";
+        fatal_if(gzputs(_orderEvidence, header) <= 0, "Cannot write evidence schema");
+    }
+    // Lossless dictionary compression, no identity/terminal sampling. Every
+    // REGISTER is visible immediately, including a producer crash before ACK.
+    fatal_if(gzwrite(_orderEvidence, record.data(), record.size()) != int(record.size()),
+             "FAIL_OBSERVATION: cannot flush order evidence");
+    // Flush complete bounded frames, not each individual access field. Worst
+    // visibility lag is 64 KiB, independent of total history size.
+    _orderEvidenceFrame += record.size();
+    if (_orderEvidenceFrame >= 64 * 1024) {
+        fatal_if(gzflush(_orderEvidence, Z_SYNC_FLUSH) != Z_OK, "Evidence frame flush failed");
+        _orderEvidenceFrame = 0;
+    }
+    if (!_orderEvidenceFlushPending) {
+        _orderEvidenceFlushPending = true;
+        schedule(new EventFunctionWrapper([this] {
+            if (_orderEvidence && _orderEvidenceFrame) {
+                fatal_if(gzflush(_orderEvidence, Z_SYNC_FLUSH) != Z_OK, "Evidence timed flush failed");
+                _orderEvidenceFrame = 0;
+            }
+            _orderEvidenceFlushPending = false;
+        }, "bounded live evidence flush", true), curTick() + 1000000);
+    }
+    _orderEvidenceBytes = gzoffset(_orderEvidence);
+    // The supervisor owns the configurable real-filesystem reserve. No per-node
+    // byte quota: a long, valid trace is not a protocol failure.
+    if (const char *diagnostic = std::getenv("EP_ORDER_DIAGNOSTIC"))
+        if (std::string(diagnostic) == "1") inform("%s", record.c_str());
+}
+
+bool
+EPBackend::evidenceCandidate(const cc::order::Stream &stream) const
+{
+    const char *tc = std::getenv("EP_ORDER_TC");
+    if (!tc) return true;
+    // Keep the current initiator generation's prelude in memory until ARM.
+    // A measured fence selects its WHOLE same-generation prefix, including
+    // stack accesses preceding ARM. Unselected generations never reach disk.
+    return ((std::string(tc) == "260" || std::string(tc) == "264") &&
+            _nodeId == 0 && stream.cpu == 0) || evidenceWindow(stream);
+}
+
+bool
+EPBackend::evidenceWindow(const cc::order::Stream &stream) const
+{
+    const char *tc = std::getenv("EP_ORDER_TC");
+    if (!tc) return true;
+    if (std::string(tc) == "260")
+        return _injectionActive && !(_orderInjectionArgument & 0x100) &&
+            stream.cpu == _injectionStream.cpu && stream.context == _injectionStream.context;
+    if (std::string(tc) == "264") {
+        const auto m = _orderMeasurements.find(stream.cpu);
+        return m != _orderMeasurements.end() && m->second.stage > 0;
+    }
+    // Other contracts have their own measured ORDER-STORE/QUEUE/RELAY/litmus
+    // records. Local stack, rendezvous and polling accesses are not evidence.
+    return false;
+}
+
+bool EPBackend::injectionAccess(const cc::order::Access &a) const
+{
+    if (!_injectionActive || a.stream.session != _injectionStream.session ||
+        a.stream.cpu != _injectionStream.cpu || a.stream.context != _injectionStream.context ||
+        a.stream.generation < _injectionStream.generation) return false;
+    const auto line = a.address & 0x7ffffc0ULL;
+    return (_orderInjectionArgument & 0x100) ?
+        (line == 0x280000 || line == 0x281000) :
+        line == cc::testonly::targetOffset(_orderInjectionArgument);
+}
+
+cc::order::Stamp EPBackend::injectionStamp(cc::order::Stamp stamp) const
+{
+    const auto *entry = _outerOrder.find(stamp.stream, stamp.seq);
+    if (entry && injectionAccess(entry->access)) cc::order::setInjectionEpoch(stamp, _injectionEpoch);
+    return stamp;
+}
+
+void EPBackend::revokeOuterReservation(const CoherenceMessage &m)
+{
+    for(auto *seq:_atomicSequencers)
+        if(seq->atomicMonitorMatches(m.b.invalidateReq.monitorCpu,m.b.invalidateReq.monitorContext,
+                                     m.b.invalidateReq.monitorGeneration))
+        seq->revokeOuterReservation(m.h.localLinePa,m.b.invalidateReq.parentAtomicReqId,
+                                   m.b.invalidateReq.predecessorEpoch);
 }
 
 } // namespace ruby

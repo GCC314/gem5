@@ -43,9 +43,13 @@
 
 #include "cpu/base.hh"
 
+#include <cerrno>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <typeinfo>
+#include <utility>
 
 #include "arch/generic/decoder.hh"
 #include "arch/generic/isa.hh"
@@ -55,6 +59,7 @@
 #include "base/logging.hh"
 #include "base/output.hh"
 #include "base/trace.hh"
+#include "config/ruby_protocol_chi.hh"
 #include "cpu/checker/cpu.hh"
 #include "cpu/thread_context.hh"
 #include "debug/Mwait.hh"
@@ -69,6 +74,11 @@
 #include "sim/sim_events.hh"
 #include "sim/sim_exit.hh"
 #include "sim/system.hh"
+
+#if RUBY_PROTOCOL_CHI
+#include "mem/ruby/protocol/chi/ep/EPBackend.hh"
+#include "mem/ruby/system/Sequencer.hh"
+#endif
 
 // Hack
 #include "sim/stat_control.hh"
@@ -139,6 +149,7 @@ BaseCPU::BaseCPU(const Params &p, bool is_checker)
       currentFunctionEnd(0), functionEntryTick(0),
       baseStats(this),
       addressMonitor(p.numThreads),
+      phase1Controls(p.numThreads),
       syscallRetryLatency(p.syscallRetryLatency),
       pwrGatingLatency(p.pwr_gating_latency),
       powerGatingOnIdle(p.power_gating_on_idle),
@@ -548,6 +559,292 @@ BaseCPU::findContext(ThreadContext *tc)
     return 0;
 }
 
+ThreadContext *
+BaseCPU::phase1Context(ThreadID thread)
+{
+    if (FullSystem || switchedOut() || thread >= threadContexts.size() ||
+        !threadContexts[thread]) {
+        throw std::runtime_error(name() + ": invalid SE Phase1 context");
+    }
+    return threadContexts[thread];
+}
+
+const BaseCPU::Phase1ControlState &
+BaseCPU::phase1ControlState(ThreadID thread) const
+{
+    return phase1Controls.at(thread);
+}
+
+void
+BaseCPU::phase1SetInjectionHandler(Phase1InjectionHandler handler)
+{
+    phase1InjectionHandler = std::move(handler);
+}
+
+void
+BaseCPU::phase1SuspendContext(ThreadID thread)
+{
+    auto *tc = phase1Context(thread);
+    if (tc->status() != ThreadContext::Active &&
+        tc->status() != ThreadContext::Suspended) {
+        throw std::runtime_error(name() + ": cannot suspend an exited context");
+    }
+    tc->suspend();
+    if (tc->status() != ThreadContext::Suspended) {
+        throw std::runtime_error(name() + ": ThreadContext refused suspension");
+    }
+    inform("[PHASE1-CONTROL] event=suspend cpu=%d context=%d socket=%u "
+           "round=%lu tick=%lu", cpuId(), tc->contextId(), socketId(),
+           phase1Controls[thread].round, curTick());
+}
+
+void
+BaseCPU::phase1ActivateContext(ThreadID thread)
+{
+    auto *tc = phase1Context(thread);
+    if (tc->status() != ThreadContext::Active &&
+        tc->status() != ThreadContext::Suspended) {
+        throw std::runtime_error(name() + ": cannot activate an exited context");
+    }
+    tc->activate();
+    if (tc->status() != ThreadContext::Active) {
+        throw std::runtime_error(name() + ": ThreadContext refused activation");
+    }
+    inform("[PHASE1-CONTROL] event=activate cpu=%d context=%d socket=%u "
+           "round=%lu tick=%lu", cpuId(), tc->contextId(), socketId(),
+           phase1Controls[thread].round, curTick());
+}
+
+void
+BaseCPU::phase1ReleasePendingLl(ThreadID thread)
+{
+    auto *tc = phase1Context(thread);
+#if RUBY_PROTOCOL_CHI
+    if (!ruby::Sequencer::releasePhase1PendingLl(tc->contextId())) {
+        throw std::runtime_error(name() + ": no accepted Phase1 LL to release");
+    }
+#else
+    (void)tc;
+    throw std::runtime_error(name() + ": Phase1 LL control requires CHI Ruby");
+#endif
+}
+
+void
+BaseCPU::phase1DrainClosed(ThreadID thread)
+{
+    auto *tc = phase1Context(thread);
+#if RUBY_PROTOCOL_CHI
+    ruby::Sequencer::phase1DrainClosed(tc->contextId());
+#else
+    (void)tc;
+    throw std::runtime_error(name() + ": Phase1 drain control requires CHI Ruby");
+#endif
+}
+
+bool
+BaseCPU::phase1Parked(ThreadID thread) const
+{
+    return thread < phase1Controls.size() && phase1Controls[thread].valid;
+}
+
+void
+BaseCPU::phase1DrainArrive(uint64_t mask, uint64_t seq)
+{
+#if RUBY_PROTOCOL_CHI
+    if (!ruby::Sequencer::phase1DrainArrive(
+            static_cast<uint32_t>(mask), static_cast<uint32_t>(seq)))
+        throw std::runtime_error(name() + ": no data Sequencer for drain arrival");
+#else
+    (void)mask; (void)seq;
+    throw std::runtime_error(name() + ": Phase1 drain requires CHI Ruby");
+#endif
+}
+
+bool
+BaseCPU::phase1ContextSuspended(ThreadID thread) const
+{
+    if (thread >= threadContexts.size() || !threadContexts[thread])
+        return false;
+    return threadContexts[thread]->status() == ThreadContext::Suspended;
+}
+
+void
+BaseCPU::phase1HaltContext(ThreadID thread)
+{
+    auto *tc = phase1Context(thread);
+    if (tc->status() == ThreadContext::Halted) return;
+    tc->halt();
+}
+
+void
+BaseCPU::phase1ContextMoved(ThreadID thread)
+{
+    threadContexts.at(thread)->getDecoderPtr()->reset();
+}
+
+int
+BaseCPU::phase1Control(ThreadID thread, uint64_t operation, uint64_t round,
+                       uint64_t argument)
+{
+    if (FullSystem || switchedOut() || thread >= threadContexts.size())
+        return -EINVAL;
+    auto *tc = threadContexts[thread];
+    if (!tc || tc->status() != ThreadContext::Active)
+        return -EINVAL;
+
+    const char *event = nullptr;
+    switch (operation) {
+      case 1: event = "context"; break;
+      case 2: event = "migration"; break;
+      case 3: event = "drain"; break;
+      case 4: break; // Arm only: exit comes from the accepted LL return gate.
+      case 5: event = "precheck"; break;
+      case 6:
+        if (phase1InjectionHandler)
+            return phase1InjectionHandler(tc, round, argument);
+#if RUBY_PROTOCOL_CHI
+        return ruby::EPBackend::armOuterOrderInjection(tc->contextId(), cpuId(),
+                                                       round, argument);
+#else
+        return -EOPNOTSUPP;
+#endif
+      case 7: event = "b-reserved"; break;
+      case 8: event = "b-ready"; break;
+      case 9:
+        if (argument != 1 && argument != 2 && argument != 3 &&
+            argument != 4 && argument != 7)
+            return -EINVAL;
+        break; // Associate a round before LL_ISSUE, no lifecycle operation.
+      case 10: event = "migration-return"; break;
+      case 11: event = "migration-spare"; break;
+      case 12: event = "migration-start"; break;
+      case 13: event = "migration-finish"; break;
+      default: return -EINVAL;
+    }
+
+    if (operation == 4) {
+#if RUBY_PROTOCOL_CHI
+        if (!ruby::Sequencer::armPhase1PendingLl(tc->contextId(), round,
+                                                cpuId()))
+            return -EBUSY;
+#else
+        return -EOPNOTSUPP;
+#endif
+    }
+    auto &control = phase1Controls[thread];
+    control.valid = true;
+    control.operation = operation == 9 ? argument : operation;
+    control.round = round;
+    control.argument = argument;
+#if RUBY_PROTOCOL_CHI
+    ruby::Sequencer::phase1SetControl(tc->contextId(), operation, round,
+                                     argument);
+#endif
+    inform("[PHASE1-CONTROL] event=%s operation=%lu round=%lu argument=%lu "
+           "cpu=%d context=%d socket=%u tick=%lu",
+           event ? event : "arm", operation, round, argument, cpuId(),
+           tc->contextId(), socketId(), curTick());
+    if (event) {
+        exitSimLoopNow(std::string("order-control:") + event + ":" +
+                       std::to_string(round) + ":" + std::to_string(cpuId()));
+    }
+    return 0;
+}
+
+int
+BaseCPU::phase1MigrateContext(uint32_t target_socket, uint64_t round,
+                             ThreadID thread)
+{
+    auto *source = phase1Context(thread);
+    if (numThreads != 1 || thread != 0 ||
+        drainState() != DrainState::Drained ||
+        system->drainState() != DrainState::Drained ||
+        source->status() != ThreadContext::Suspended) {
+        throw std::runtime_error(name() +
+            ": migration requires a drained suspended single-thread CPU "
+            "and an explicitly parked destination CPU");
+    }
+
+    // Use a parked CPU on this same node. Same-system configurations may also
+    // contain other nodes, so only a spare explicitly parked with op11 (or a
+    // previous migration's vacated source) is eligible.
+    BaseCPU *destination = nullptr;
+    for (auto *candidate : cpuList) {
+        if (candidate == this || candidate->system != system ||
+            candidate->switchedOut() || candidate->socketId() != target_socket ||
+            candidate->numThreads != 1 ||
+            typeid(*candidate) != typeid(*this) ||
+            candidate->threadContexts.size() != 1 ||
+            candidate->drainState() != DrainState::Drained ||
+            candidate->threadContexts[0]->status() != ThreadContext::Suspended ||
+            !candidate->phase1Controls[0].valid ||
+            candidate->phase1Controls[0].operation != 11)
+            continue;
+        if (!destination || candidate->cpuId() < destination->cpuId())
+            destination = candidate;
+    }
+    if (!destination) {
+        throw std::runtime_error(name() +
+            ": no parked same-model CPU on requested socket");
+    }
+
+    auto *target = destination->threadContexts[0];
+    auto *process = source->getProcessPtr();
+    auto *spare_process = target->getProcessPtr();
+    if (!process || !spare_process || source->getIsaPtr() == target->getIsaPtr())
+        throw std::runtime_error(name() + ": invalid/shared-ISA migration target");
+    if (!getDataPort().isConnected() ||
+        !destination->getDataPort().isConnected() ||
+        &getDataPort().getPeer() == &destination->getDataPort().getPeer()) {
+        throw std::runtime_error(name() +
+            ": migration must use distinct connected memory ports");
+    }
+
+    const auto context = source->contextId();
+    const auto spare_context = target->contextId();
+    const auto pid = _pid;
+    const auto task = _taskId;
+    const auto control = phase1Controls[thread];
+
+    // ThreadContext takeover invokes the existing source/destination lifecycle
+    // hooks, copies architectural state and decoder state, and halts source.
+    // Do not use BaseCPU::takeOverFrom: it steals source's physical ports.
+    target->setProcessPtr(process);
+    target->takeOverFrom(source);
+    source->setProcessPtr(spare_process);
+    source->setContextId(spare_context);
+    source->setStatus(ThreadContext::Suspended);
+    target->setStatus(ThreadContext::Suspended);
+    system->replaceThreadContext(target, context);
+    system->replaceThreadContext(source, spare_context);
+    destination->_pid = pid;
+    destination->_taskId = task;
+    _pid = invldPid;
+    _taskId = context_switch_task_id::Unknown;
+    destination->phase1Controls[0] = control;
+    phase1Controls[thread] = {true, 11, round, 0};
+
+    source->getIsaPtr()->setThreadContext(source);
+    target->getIsaPtr()->setThreadContext(target);
+    source->getMMUPtr()->flushAll();
+    target->getMMUPtr()->flushAll();
+    phase1ContextMoved(thread);
+    destination->phase1ContextMoved(0);
+#if RUBY_PROTOCOL_CHI
+    ruby::Sequencer::phase1ContextMigrated(context, cpuId(),
+        destination->cpuId(), socketId(), destination->socketId());
+    ruby::Sequencer::phase1SetControl(context, control.operation, round,
+                                     control.argument);
+#endif
+    inform("[PHASE1-CONTROL] event=migration-complete round=%lu context=%d "
+           "old_cpu=%d new_cpu=%d old_socket=%u new_socket=%u "
+           "old_port=%s new_port=%s tick=%lu", round, context, cpuId(),
+           destination->cpuId(), socketId(), destination->socketId(),
+           getDataPort().getPeer().name(),
+           destination->getDataPort().getPeer().name(), curTick());
+    return destination->cpuId();
+}
+
 void
 BaseCPU::activateContext(ThreadID thread_num)
 {
@@ -655,6 +952,8 @@ BaseCPU::takeOverFrom(BaseCPU *oldCPU)
         newTC->getIsaPtr()->setThreadContext(newTC);
 
         newTC->takeOverFrom(oldTC);
+        phase1Controls[i] = oldCPU->phase1Controls[i];
+        oldCPU->phase1Controls[i] = {};
 
         assert(newTC->contextId() == oldTC->contextId());
         assert(newTC->threadId() == oldTC->threadId());
@@ -690,6 +989,7 @@ BaseCPU::takeOverFrom(BaseCPU *oldCPU)
     // we are switching to.
     getInstPort().takeOverFrom(&oldCPU->getInstPort());
     getDataPort().takeOverFrom(&oldCPU->getDataPort());
+    phase1InjectionHandler = std::move(oldCPU->phase1InjectionHandler);
 
     // Switch over the reset line as well, if necessary.
     if (oldCPU->modelResetPort.isConnected())

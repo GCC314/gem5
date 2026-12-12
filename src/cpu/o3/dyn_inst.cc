@@ -39,6 +39,10 @@
  */
 
 #include "cpu/o3/dyn_inst.hh"
+#include "config/ruby_protocol_chi.hh"
+#if RUBY_PROTOCOL_CHI
+#include "mem/ruby/system/Sequencer.hh"
+#endif
 
 #include <algorithm>
 
@@ -381,6 +385,8 @@ DynInst::initiateAcc()
 Fault
 DynInst::completeAcc(PacketPtr pkt)
 {
+    if (pkt && pkt->req && pkt->req->isOuterFence())
+        outerFenceRequest = pkt->req;
     // @todo: Pretty convoluted way to avoid squashing from happening
     // when using the TC during an instruction's execution
     // (specifically for instructions that have side-effects that use
@@ -409,13 +415,54 @@ DynInst::trap(const Fault &fault)
 
 Fault
 DynInst::initiateMemRead(Addr addr, unsigned size, Request::Flags flags,
-                               const std::vector<bool> &byte_enable)
+                                const std::vector<bool> &byte_enable)
 {
     assert(byte_enable.size() == size);
+    // RCsc LDAR must not execute before an older STLR has even reached the
+    // Sequencer. Reuse the non-speculative replay path: Commit waits older
+    // stores, the memory dependence barrier blocks younger loads/stores, and
+    // LSQ snoop validation remains active. LDAPR deliberately stays RCpc.
+    if (Request::outerOrderEnabled() && (flags & Request::ACQUIRE))
+        flags.set(Request::STRICT_ORDER);
+    // A reservation is architectural state, unlike an ordinary speculative
+    // load result. Do not acquire a Home token ahead of the retiring control
+    // syscall and later replay that LL after a context-generation change.
+    // Use the normal non-speculative LSQ path; snoop and generation checks
+    // remain enabled, including stale held-response rejection.
+    if (Request::outerOrderEnabled() && (flags & Request::LLSC))
+        flags.set(Request::STRICT_ORDER);
     return cpu->pushRequest(
         dynamic_cast<DynInstPtr::PtrType>(this),
         /* ld */ true, nullptr, size, addr, flags, nullptr, nullptr,
         byte_enable);
+}
+
+void
+DynInst::updateMiscRegs()
+{
+    const bool no_squash_from_TC = thread->noSquashFromTC;
+    thread->noSquashFromTC = true;
+    for (int i = 0; i < _destMiscRegIdx.size(); i++)
+        cpu->setMiscReg(_destMiscRegIdx[i], _destMiscRegVal[i], threadNumber);
+#if RUBY_PROTOCOL_CHI
+    // A delayed old LL still returns its read value, but its deferred LOCKFLAG
+    // write must not undo a real suspend/drain/takeover generation change.
+    if (isLoad() && savedRequest && savedRequest->mainReq()->isLLSC() &&
+        !ruby::Sequencer::monitorGenerationCurrent(savedRequest->mainReq()))
+        tcBase()->getIsaPtr()->globalClearExclusive();
+#endif
+    thread->noSquashFromTC = no_squash_from_TC;
+}
+
+void
+DynInst::retireOuterFence()
+{
+#if RUBY_PROTOCOL_CHI
+    if (outerFenceRequest) {
+        ruby::Sequencer::outerFenceRetired(outerFenceRequest, contextId());
+        outerFenceRequest.reset();
+    }
+#endif
 }
 
 Fault

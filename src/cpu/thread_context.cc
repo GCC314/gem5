@@ -53,9 +53,24 @@
 #include "params/BaseCPU.hh"
 #include "sim/full_system.hh"
 #include "sim/system.hh"
+#include "config/ruby_protocol_chi.hh"
+#if RUBY_PROTOCOL_CHI
+#include "mem/ruby/system/Sequencer.hh"
+#endif
 
 namespace gem5
 {
+
+void
+ThreadContext::notifyContextLifecycle(const char *origin)
+{
+#if RUBY_PROTOCOL_CHI
+    // Generation advances before any subsequent request (including an old LL
+    // response). The ISA hook also clears its architectural LOCKFLAG.
+    ruby::Sequencer::contextLifecycle(contextId(), origin);
+#endif
+    getIsaPtr()->globalClearExclusive();
+}
 
 void
 ThreadContext::compare(ThreadContext *one, ThreadContext *two)
@@ -254,10 +269,13 @@ takeOverFrom(ThreadContext &ntc, ThreadContext &otc)
 {
     assert(ntc.getProcessPtr() == otc.getProcessPtr());
 
+    otc.notifyContextLifecycle("takeover_source");
+
     ntc.setStatus(otc.status());
     ntc.copyArchRegs(&otc);
     ntc.setContextId(otc.contextId());
     ntc.setThreadId(otc.threadId());
+    ntc.notifyContextLifecycle("takeover_destination");
 
     if (FullSystem)
         assert(ntc.getSystemPtr() == otc.getSystemPtr());

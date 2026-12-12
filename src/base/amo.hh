@@ -36,12 +36,23 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <ostream>
 
 namespace gem5
 {
 
+// Value-only ISA contract. No lambda, pointer, or host function is serialized.
+struct AtomicDescriptor {
+    bool valid = false;
+    uint8_t op = 0, size = 0, order = 0, failureOrder = 0;
+    uint64_t compare = 0, operand = 0;
+};
+inline std::ostream &operator<<(std::ostream &out,const AtomicDescriptor &d)
+{ return out << "AtomicDescriptor(" << unsigned(d.op) << "," << unsigned(d.size) << ")"; }
+
 struct AtomicOpFunctor
 {
+    AtomicDescriptor outerAtomic;
     /**
      * @ingroup api_atomic_op
      * @{
